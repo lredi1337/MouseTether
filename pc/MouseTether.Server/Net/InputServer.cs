@@ -1,0 +1,177 @@
+using System.Net;
+using System.Net.Sockets;
+using MouseTether.Server.Input;
+
+namespace MouseTether.Server.Net;
+
+/// <summary>Сервер MouseTether: TCP-управление, UDP-движение, обнаружение.</summary>
+public sealed class InputServer : IDisposable
+{
+    public AppSettings Settings { get; }
+    readonly IInputSink _sink;
+    readonly object _lock = new();
+    readonly List<ClientSession> _sessions = new();
+    TcpListener? _listener;
+    Socket? _udp;
+    Thread? _udpThread;
+    Discovery? _discovery;
+    CancellationTokenSource? _cts;
+    Timer? _watchdog;
+    uint _nextId = (uint)Random.Shared.Next(1, int.MaxValue);
+
+    public bool Running { get; private set; }
+    public event Action? Changed;
+    public event Action<string>? Log;
+
+    /// <summary>Спросить пользователя, пускать ли новое устройство. Без обработчика — отказ.</summary>
+    public Func<ClientSession, Task<bool>>? ApprovalHandler { get; set; }
+
+    public InputServer(AppSettings settings, IInputSink? sink = null)
+    {
+        Settings = settings;
+        _sink = sink ?? WinInput.Instance;
+    }
+
+    public ClientSession[] Sessions { get { lock (_lock) return _sessions.ToArray(); } }
+
+    public void LogMsg(string s) => Log?.Invoke($"[{DateTime.Now:HH:mm:ss}] {s}");
+    public void NotifyChanged() => Changed?.Invoke();
+
+    public Task<bool> Approve(ClientSession s) => ApprovalHandler?.Invoke(s) ?? Task.FromResult(false);
+
+    public void Start()
+    {
+        if (Running) return;
+        _cts = new CancellationTokenSource();
+        int port = Settings.Port;
+        try
+        {
+            _listener = new TcpListener(IPAddress.Any, port);
+            _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ExclusiveAddressUse, true);
+            _listener.Start();
+
+            _udp = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            _udp.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ExclusiveAddressUse, true);
+            _udp.Bind(new IPEndPoint(IPAddress.Any, port));
+            _udp.ReceiveBufferSize = 1 << 18;
+            const int SIO_UDP_CONNRESET = -1744830452;
+            try { _udp.IOControl(SIO_UDP_CONNRESET, new byte[] { 0 }, null); } catch { }
+        }
+        catch (Exception ex)
+        {
+            LogMsg($"Не удалось открыть порт {port}: {ex.Message}");
+            StopSockets();
+            throw;
+        }
+
+        try
+        {
+            _discovery = new Discovery(Settings);
+            _discovery.Start();
+        }
+        catch (Exception ex) { LogMsg($"Обнаружение недоступно (порт {Settings.DiscoveryPort}): {ex.Message}"); _discovery = null; }
+
+        _udpThread = new Thread(UdpLoop) { IsBackground = true, Name = "MouseTether UDP", Priority = ThreadPriority.AboveNormal };
+        _udpThread.Start();
+        _ = AcceptLoop(_listener, _cts.Token);
+        _watchdog = new Timer(_ => Watchdog(), null, 1000, 1000);
+
+        Running = true;
+        LogMsg($"Сервер запущен: порт {port} (TCP/UDP), обнаружение {Settings.DiscoveryPort}/UDP");
+        NotifyChanged();
+    }
+
+    public void Stop()
+    {
+        if (!Running) return;
+        Running = false;
+        _cts?.Cancel();
+        _watchdog?.Dispose(); _watchdog = null;
+        foreach (var s in Sessions) s.Shutdown();
+        lock (_lock) _sessions.Clear();
+        StopSockets();
+        _discovery?.Dispose(); _discovery = null;
+        _cts?.Dispose(); _cts = null;
+        LogMsg("Сервер остановлен");
+        NotifyChanged();
+    }
+
+    void StopSockets()
+    {
+        try { _listener?.Stop(); } catch { }
+        _listener = null;
+        try { _udp?.Close(); } catch { }
+        _udp = null;
+        _udpThread?.Join(500);
+        _udpThread = null;
+    }
+
+    async Task AcceptLoop(TcpListener listener, CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            TcpClient c;
+            try { c = await listener.AcceptTcpClientAsync(ct); }
+            catch { break; }
+            ClientSession s;
+            lock (_lock)
+            {
+                if (_sessions.Count >= 8) { c.Close(); continue; }
+                uint id = unchecked(_nextId++);
+                if (id == 0) id = unchecked(_nextId++);
+                s = new ClientSession(this, c, id, _sink);
+                _sessions.Add(s);
+            }
+            s.Run();
+            NotifyChanged();
+        }
+    }
+
+    void UdpLoop()
+    {
+        var sock = _udp;
+        if (sock == null) return;
+        var buf = new byte[2048];
+        EndPoint from = new IPEndPoint(IPAddress.Any, 0);
+        while (sock == _udp)
+        {
+            int n;
+            try { n = sock.ReceiveFrom(buf, ref from); }
+            catch (SocketException) { if (_udp != sock) break; continue; }
+            catch { break; }
+            if (!Proto.TryParse(buf.AsSpan(0, n), out var p)) continue;
+            ClientSession? s;
+            lock (_lock) s = _sessions.Find(x => x.Id == p.Session);
+            if (s == null) continue;
+            // пакет должен прийти с того же IP, что и TCP-соединение
+            var ip = ((IPEndPoint)from).Address;
+            if (!ip.Equals(s.Remote.Address) && !IPAddress.IsLoopback(s.Remote.Address)) continue;
+            s.MarkUdp();
+            s.HandlePacket(p);
+        }
+    }
+
+    void Watchdog()
+    {
+        long now = Environment.TickCount64;
+        foreach (var s in Sessions)
+            if (now - s.LastRxTicks > 6000) s.Shutdown(); // RemoveSession вызовет цикл чтения
+    }
+
+    public void RemoveSession(ClientSession s, string reason)
+    {
+        bool removed;
+        lock (_lock) removed = _sessions.Remove(s);
+        if (!removed) return;
+        if (s.Ready) LogMsg($"Отключено: {s.DeviceName} ({reason})");
+        NotifyChanged();
+    }
+
+    /// <summary>Закрыть соединения устройства (после «Забыть»).</summary>
+    public void Kick(string deviceId)
+    {
+        foreach (var s in Sessions) if (s.DeviceId == deviceId) s.Kick();
+    }
+
+    public void Dispose() => Stop();
+}
