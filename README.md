@@ -1,7 +1,25 @@
+<div align="center">
+
 # MouseTether
 
-**Телефон как мышь и клавиатура для компьютера.** По Wi-Fi или кабелю, без рекламы и ограничений.
-Сделан по той же схеме, что и SoundTether: компьютер находится сам, сопряжение по QR-коду.
+**Телефон как мышь и клавиатура для компьютера.**
+
+По Wi-Fi или кабелю. Бесплатно, без рекламы и ограничений, с открытым кодом.
+
+[![Windows 10/11](https://img.shields.io/badge/Windows-10%20%2F%2011-1f1f23?style=flat-square)](#установка)
+[![Android 8.0+](https://img.shields.io/badge/Android-8.0%2B-1f1f23?style=flat-square)](#установка)
+[![Лицензия GPL-3.0](https://img.shields.io/badge/лицензия-GPL--3.0-1f1f23?style=flat-square)](LICENSE)
+[![Последняя версия](https://img.shields.io/github/v/release/lredi1337/MouseTether?style=flat-square&color=e53935&label=версия)](https://github.com/lredi1337/MouseTether/releases/latest)
+
+<br>
+
+[![Скачать для Windows](https://img.shields.io/badge/Скачать_для_Windows-MouseTether.exe-e53935?style=for-the-badge)](https://github.com/lredi1337/MouseTether/releases/latest/download/MouseTether.exe)
+&nbsp;
+[![Скачать для Android](https://img.shields.io/badge/Скачать_для_Android-MouseTether.apk-e53935?style=for-the-badge)](https://github.com/lredi1337/MouseTether/releases/latest/download/MouseTether.apk)
+
+</div>
+
+Сделан по той же схеме, что и [SoundTether](https://github.com/lredi1337/SoundTether): компьютер находится сам, сопряжение по QR-коду.
 
 ## Что умеет
 
