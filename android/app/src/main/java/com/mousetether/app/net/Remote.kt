@@ -29,7 +29,8 @@ object Remote {
     sealed interface State {
         data object Idle : State
         data class Connecting(val server: ServerInfo, val attempt: Int = 0) : State
-        data class Pending(val server: ServerInfo) : State
+        /** code — код сверки: тот же должен быть в окне на ПК, иначе соединение подменено. */
+        data class Pending(val server: ServerInfo, val code: String) : State
         data class Connected(val server: ServerInfo, val pcName: String, val udp: Boolean) : State
         /** retryable = false: компьютер сам отказал/отключил — без автоповтора. */
         data class Failed(val server: ServerInfo, val message: String, val retryable: Boolean = true) : State
@@ -60,6 +61,18 @@ object Remote {
     private val seq = AtomicInteger(0)
     private lateinit var settings: Settings
 
+    // рукопожатие и шифрование (протокол v2)
+    private var ecdh: EcdhKey? = null
+    private var nc: ByteArray? = null
+    private var helloBytes: ByteArray? = null
+    private var tx: FrameCipher? = null
+    @Volatile private var rx: FrameCipher? = null // читает поток чтения
+    private var packets: PacketCipher? = null
+    private var sas = ""
+    private var authMode = ""
+    /** Вход по токену не прошёл — следующая попытка как новое устройство (с подтверждением на ПК). */
+    private var skipToken = false
+
     val isConnected get() = _state.value is State.Connected
 
     fun connect(settings: Settings, server: ServerInfo) {
@@ -67,6 +80,7 @@ object Remote {
         io.execute {
             closeLocked()
             userClosed = false
+            skipToken = false
             open(server, 0)
         }
     }
@@ -99,7 +113,11 @@ object Remote {
         queued.incrementAndGet()
         io.execute {
             queued.decrementAndGet()
-            val p = Proto.packet(type, session, seq.incrementAndGet(), a, b)
+            val pc = packets ?: return@execute
+            val n = seq.incrementAndGet()
+            // счётчик — это nonce AES-GCM: по кругу не идём, переподключаемся с новыми ключами
+            if (n == 0) { socket?.close(); return@execute }
+            val p = pc.seal(type, session, n, a, b)
             val u = udp
             if (!motionOverTcp && u != null) {
                 try { u.send(DatagramPacket(p, p.size)); udpSent++ } catch (_: Exception) { switchToTcp() }
@@ -149,18 +167,22 @@ object Remote {
         val input = DataInputStream(BufferedInputStream(s.getInputStream(), 16384))
         Thread({ readLoop(my, server, input) }, "MouseTether-read").start()
 
-        // токен отдаём только тому компьютеру, которому он выдан: по id, а по адресу — лишь если id неизвестен
-        val token = if (server.id.isNotEmpty()) settings.token(server.id) else settings.token("addr:${server.key}")
+        // hello несёт только обязательство на ключ ECDH; токен и ключ из QR по сети не идут никогда
+        val key = EcdhKey()
+        val nonce = Handshake.random(Handshake.NONCE_LEN)
+        ecdh = key; nc = nonce
         val hello = JSONObject()
             .put("t", "hello").put("proto", Proto.VERSION).put("app", "MouseTether-Android").put("ver", "1.1")
             .put("device", deviceName()).put("id", settings.deviceId)
-        token?.let { hello.put("token", it) }
-        server.pairKey?.let { hello.put("pair", it) }
-        sendJsonLocked(hello)
+            .put("commit", Proto.b64(Handshake.commit(key.public, nonce)))
+            .toString().toByteArray(Charsets.UTF_8)
+        helloBytes = hello
+        sendFrameLocked(Proto.FRAME_JSON, hello)
 
         pinger = io.scheduleWithFixedDelay({
             if (gen != my) return@scheduleWithFixedDelay
             if (SystemClock.elapsedRealtime() - lastRx > 5000) { connectionLost(my, server, "нет ответа от компьютера"); return@scheduleWithFixedDelay }
+            if (tx == null) return@scheduleWithFixedDelay // до рукопожатия пингов нет
             val ts = SystemClock.elapsedRealtime()
             pingUdp[ts] = udpSent
             if (pingUdp.size > 20) pingUdp.remove(pingUdp.keys.min())
@@ -171,14 +193,27 @@ object Remote {
     private fun readLoop(my: Int, server: ServerInfo, input: DataInputStream) {
         val buf = ByteArray(65536)
         var reason = "соединение закрыто"
+        var sealedSeen = false
         try {
             while (true) {
                 val kind = input.readUnsignedByte()
                 val len = input.readUnsignedShort()
                 input.readFully(buf, 0, len)
-                if (kind != Proto.FRAME_JSON) continue
-                val msg = try { JSONObject(String(buf, 0, len, Charsets.UTF_8)) } catch (_: Exception) { continue }
-                io.execute { if (gen == my) onMessage(my, server, msg) }
+                val data: ByteArray
+                if (kind == Proto.FRAME_SEALED) {
+                    val head = byteArrayOf(kind.toByte(), (len shr 8).toByte(), len.toByte())
+                    val opened = rx?.open(head, buf, len) ?: throw java.io.IOException("кадр не прошёл проверку подлинности")
+                    sealedSeen = true
+                    if (opened.first != Proto.FRAME_JSON) continue
+                    data = opened.second
+                } else {
+                    // открытые кадры — только до первого зашифрованного (challenge, error)
+                    if (sealedSeen) throw java.io.IOException("незашифрованный кадр")
+                    if (kind != Proto.FRAME_JSON) continue
+                    data = buf.copyOf(len)
+                }
+                val msg = try { JSONObject(String(data, Charsets.UTF_8)) } catch (_: Exception) { continue }
+                io.execute { if (gen == my) onMessage(my, server, msg, data) }
             }
         } catch (e: Exception) {
             reason = e.message ?: reason
@@ -186,18 +221,21 @@ object Remote {
         io.execute { if (gen == my) connectionLost(my, server, reason) }
     }
 
-    private fun onMessage(my: Int, server: ServerInfo, m: JSONObject) {
+    private fun onMessage(my: Int, server: ServerInfo, m: JSONObject, raw: ByteArray) {
         lastRx = SystemClock.elapsedRealtime()
-        when (m.optString("t")) {
-            "pending" -> _state.value = State.Pending(server)
+        val t = m.optString("t")
+        // до рукопожатия принимаем только challenge и error; всё остальное — лишь зашифрованным
+        if (tx == null && t != "challenge" && t != "error") return
+        when (t) {
+            "challenge" -> onChallenge(my, server, m, raw)
+            "pending" -> _state.value = State.Pending(server, sas)
             "welcome" -> {
                 session = m.optLong("session").toInt()
+                seq.set(0)
+                skipToken = false
                 val serverId = m.optString("id")
                 val token = m.optString("token")
-                if (token.isNotEmpty()) {
-                    if (serverId.isNotEmpty()) settings.setToken(serverId, token)
-                    settings.setToken("addr:${server.key}", token)
-                }
+                if (token.isNotEmpty() && serverId.isNotEmpty()) settings.setToken(serverId, token)
                 settings.lastServerKey = server.key
                 if (serverId.isNotEmpty()) settings.lastServerId = serverId
                 settings.updateManual(server.key, m.optString("name", server.name), serverId)
@@ -220,7 +258,17 @@ object Remote {
                 }
             }
             "error" -> {
-                val msg = when (m.optString("code")) {
+                val code = m.optString("code")
+                // токен не подошёл (устройство забыто на ПК или ключ сменён) — один раз пробуем как новое устройство
+                if (code == "auth" && authMode == Handshake.MODE_TOKEN && !skipToken) {
+                    skipToken = true
+                    closeLocked()
+                    open(server, attemptNow)
+                    return
+                }
+                val msg = when (code) {
+                    "auth" -> if (authMode == Handshake.MODE_PAIR) "QR-код устарел. Откройте QR-код на компьютере заново и отсканируйте его."
+                              else "Не удалось установить защищённое соединение с компьютером."
                     "denied" -> "Компьютер не разрешил подключение."
                     "kicked" -> "Отключено на компьютере."
                     "proto" -> "Версии приложения и программы на ПК не совпадают. Обновите обе."
@@ -231,6 +279,46 @@ object Remote {
                 _state.value = State.Failed(server, msg, retryable = false)
             }
         }
+    }
+
+    /**
+     * Ответ сервера на hello: его ключ ECDH и nonce. Раскрываем свой ключ и доказываем знание секрета —
+     * токена этого компьютера (по его id), ключа из QR или ничего (новое устройство: сверка кода на экранах).
+     * Сразу после auth всё идёт зашифрованным.
+     */
+    private fun onChallenge(my: Int, server: ServerInfo, m: JSONObject, raw: ByteArray) {
+        val key = ecdh ?: return
+        val nonce = nc ?: return
+        val hello = helloBytes ?: return
+        ecdh = null
+        val serverId = m.optString("id")
+        val epkS = Proto.fromB64(m.optString("epk"), Handshake.PUB_LEN)
+        if (m.optInt("proto") != Proto.VERSION || serverId.isEmpty() || epkS == null) {
+            closeLocked()
+            _state.value = State.Failed(server, "Компьютер ответил непонятно. Обновите MouseTether на ПК.")
+            return
+        }
+        val token = if (skipToken) null else settings.token(serverId)
+        val pairKey = server.pairKey?.takeIf { m.optBoolean("pair") }
+        val (mode, psk) = when {
+            token != null -> Handshake.MODE_TOKEN to token
+            pairKey != null -> Handshake.MODE_PAIR to pairKey
+            else -> Handshake.MODE_NEW to null
+        }
+        val keys = try {
+            Handshake.derive(key.agree(epkS), mode, psk, Handshake.transcript(hello, raw, key.public, nonce))
+        } catch (_: Exception) {
+            closeLocked()
+            _state.value = State.Failed(server, "Не удалось установить защищённое соединение с компьютером.")
+            return
+        }
+        authMode = mode
+        sas = keys.sas
+        rx = FrameCipher(keys.s2c) // до отправки auth: ответ сервера уже будет зашифрован
+        sendJsonLocked(JSONObject().put("t", "auth").put("mode", mode)
+            .put("epk", Proto.b64(key.public)).put("nc", Proto.b64(nonce)).put("proof", Proto.b64(keys.proof)))
+        tx = FrameCipher(keys.c2s)
+        packets = PacketCipher(keys.udp)
     }
 
     private fun connectionLost(my: Int, server: ServerInfo, reason: String) {
@@ -265,12 +353,15 @@ object Remote {
         sendFrameLocked(Proto.FRAME_JSON, b)
     }
 
+    /** После рукопожатия кадр уходит зашифрованным (kind=3), до него — как есть (только hello и auth). */
     private fun sendFrameLocked(kind: Int, data: ByteArray) {
         val o = out ?: return
-        if (data.size > 65535) return
-        val f = ByteArray(3 + data.size)
-        f[0] = kind.toByte(); f[1] = (data.size shr 8).toByte(); f[2] = data.size.toByte()
-        System.arraycopy(data, 0, f, 3, data.size)
+        if (data.size > 65535 - 17) return
+        val c = tx
+        val f = if (c != null) c.seal(kind, data) else ByteArray(3 + data.size).also {
+            it[0] = kind.toByte(); it[1] = (data.size shr 8).toByte(); it[2] = data.size.toByte()
+            System.arraycopy(data, 0, it, 3, data.size)
+        }
         try { o.write(f); o.flush() } catch (_: Exception) { val g = gen; io.execute { if (gen == g) socket?.close() } }
     }
 
@@ -280,6 +371,7 @@ object Remote {
         try { socket?.close() } catch (_: Exception) {}
         try { udp?.close() } catch (_: Exception) {}
         socket = null; out = null; udp = null
+        ecdh = null; nc = null; helloBytes = null; tx = null; rx = null; packets = null
         _rtt.value = -1
     }
 

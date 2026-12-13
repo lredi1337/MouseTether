@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
 using MouseTether.Server.Input;
@@ -24,6 +25,10 @@ public sealed class ClientSession
     public string AppVersion { get; private set; } = "";
     public bool Ready { get; private set; }
     public bool Pending { get; private set; }
+    /// <summary>Рукопожатие v2 пройдено: кадры шифруются в обе стороны.</summary>
+    public bool Keyed => _rx != null;
+    /// <summary>Код сверки для первого сопряжения (тот же показан на телефоне).</summary>
+    public string? PairCode { get; private set; }
     public InputContext Input { get; }
     public DateTime ConnectedAt { get; } = DateTime.Now;
     public long LastRxTicks { get; private set; } = Environment.TickCount64;
@@ -35,6 +40,13 @@ public sealed class ClientSession
     ulong _seqWindow; // какие из 64 предыдущих seq уже были — опоздавший пакет не теряется, повтор отбрасывается
     bool _haveSeq;
     readonly object _seqLock = new();
+
+    // рукопожатие и шифрование (протокол v2)
+    byte[]? _helloBytes, _challengeBytes, _commit, _ns;
+    EcdhKey? _ecdh;
+    bool _authSeen;
+    FrameCipher? _rx, _tx;      // _rx — только поток чтения, _tx — под _writeLock
+    PacketCipher? _udpCipher;   // под _seqLock
 
     public CancellationToken Closed => _closed.Token;
 
@@ -69,22 +81,33 @@ public sealed class ClientSession
                 int len = BinaryPrimitives.ReadUInt16BigEndian(head.AsSpan(1));
                 await _stream.ReadExactlyAsync(buf.AsMemory(0, len), _closed.Token);
                 LastRxTicks = Environment.TickCount64;
-                if (head[0] == Proto.FrameJson)
+                byte kind = head[0];
+                byte[] data;
+                if (_rx != null)
+                {
+                    // после рукопожатия — только зашифрованные кадры; подделка или пропуск кадра рвёт соединение
+                    if (kind != Proto.FrameSealed || !_rx.TryOpen(head, buf.AsSpan(0, len), out kind, out data))
+                    { reason = "кадр не прошёл проверку подлинности"; break; }
+                }
+                else if (kind == Proto.FrameJson) data = buf[..len];
+                else continue; // до рукопожатия — только JSON hello/auth
+
+                if (kind == Proto.FrameJson)
                 {
                     JsonObject? o = null;
-                    try { o = JsonNode.Parse(Encoding.UTF8.GetString(buf, 0, len)) as JsonObject; } catch { }
+                    try { o = JsonNode.Parse(Encoding.UTF8.GetString(data)) as JsonObject; } catch { }
                     bool keep = true;
                     if (o != null)
                     {
-                        try { keep = HandleJson(o); }
+                        try { keep = _rx == null ? HandlePlain(o, data) : HandleJson(o); }
                         catch (Exception ex) when (ex is InvalidOperationException or FormatException or ArgumentException)
                         { /* поле не того типа — пропускаем сообщение */ }
                     }
                     if (!keep) { reason = "до свидания"; break; }
                 }
-                else if (head[0] == Proto.FramePacket && Proto.TryParse(buf.AsSpan(0, len), out var p))
+                else if (kind == Proto.FramePacket)
                 {
-                    if (p.Session == Id) { TcpPackets++; HandlePacket(p); }
+                    if (HandlePacket(data)) TcpPackets++;
                 }
             }
         }
@@ -97,15 +120,25 @@ public sealed class ClientSession
         _server.RemoveSession(this, reason);
     }
 
-    /// <summary>Возвращает false, если клиент попрощался.</summary>
+    /// <summary>Открытые сообщения до установки ключей: только hello и auth. false — закрыть соединение.</summary>
+    bool HandlePlain(JsonObject o, byte[] raw)
+    {
+        switch (Str(o, "t"))
+        {
+            case "hello": OnHello(o, raw); return true;
+            case "auth": return OnAuth(o);
+            case "bye": return false;
+        }
+        return true; // пинги и ввод до рукопожатия не принимаются и не держат слот
+    }
+
+    /// <summary>Зашифрованные сообщения. Возвращает false, если клиент попрощался.</summary>
     bool HandleJson(JsonObject o)
     {
         string t = Str(o, "t") ?? "";
         switch (t)
         {
-            case "hello": OnHello(o); return true;
             case "ping":
-                if (!Ready && !Pending && DeviceId.Length == 0) return true; // до hello не отвечаем: пинги не держат слот
                 Send(new JsonObject { ["t"] = "pong", ["ts"] = o["ts"]?.DeepClone(), ["udp"] = Interlocked.Read(ref UdpPackets) });
                 return true;
             case "bye": return false;
@@ -134,39 +167,99 @@ public sealed class ClientSession
         return true;
     }
 
-    void OnHello(JsonObject o)
+    void OnHello(JsonObject o, byte[] raw)
     {
-        if (Ready || Pending || _helloSeen) return;
+        if (_helloSeen) return;
         _helloSeen = true;
         int proto = o["proto"] is JsonValue pv && pv.TryGetValue<int>(out var pi) ? pi : 0;
         DeviceName = CleanName(Str(o, "device")) ?? Remote.Address.ToString();
         DeviceId = Trim(Str(o, "id"), 128) ?? "";
         AppVersion = Trim(Str(o, "ver"), 32) ?? "";
-        if (proto != Proto.Version)
+        _commit = Proto.FromB64(Str(o, "commit"), 32);
+        if (proto != Proto.Version || _commit == null)
         {
-            Send(new JsonObject { ["t"] = "error", ["code"] = "proto", ["msg"] = "Unsupported protocol version" });
+            // клиент v1 (токен открытым текстом) сюда же: его токен не проверяем вовсе
+            SendPlain(new JsonObject { ["t"] = "error", ["code"] = "proto", ["msg"] = "Unsupported protocol version" });
             _ = CloseSoon();
             return;
         }
         if (DeviceId.Length == 0) DeviceId = "anon-" + Remote.Address;
-        string? token = Str(o, "token");
-        string? pair = Str(o, "pair");
+        _helloBytes = raw;
+        _ecdh = new EcdhKey();
+        _ns = Handshake.Random(Handshake.NonceLen);
         var s = _server.Settings;
+        _challengeBytes = Proto.Json(new JsonObject
+        {
+            ["t"] = "challenge", ["proto"] = Proto.Version, ["id"] = s.ServerId,
+            ["ns"] = Proto.B64(_ns), ["epk"] = Proto.B64(_ecdh.Public), ["pair"] = s.IsPairWindowOpen,
+        });
+        SendRaw(Proto.MakeFrame(Proto.FrameJson, _challengeBytes));
+    }
 
-        if (s.IsTrusted(DeviceId, token)) { s.Touch(DeviceId, DeviceName); Accept(token!, "известное устройство"); return; }
-        if (s.IsPairKey(pair)) { Accept(s.Trust(DeviceId, DeviceName), "сопряжение по QR-коду"); return; }
-        if (!s.RequireApproval) { Accept(s.Trust(DeviceId, DeviceName), "подтверждение отключено"); return; }
+    /// <summary>
+    /// Ответ телефона: раскрытый ключ ECDH и доказательство знания секрета (токена, ключа из QR или ничего — для нового
+    /// устройства). Токен по сети не передаётся. false — проверка не пройдена, соединение закрывается.
+    /// </summary>
+    bool OnAuth(JsonObject o)
+    {
+        if (_authSeen || _helloBytes == null || _challengeBytes == null || _ecdh == null) return true;
+        _authSeen = true;
+        var s = _server.Settings;
+        string mode = Str(o, "mode") ?? "";
+        var epkC = Proto.FromB64(Str(o, "epk"), Handshake.PubLen);
+        var nc = Proto.FromB64(Str(o, "nc"), Handshake.NonceLen);
+        var proof = Proto.FromB64(Str(o, "proof"), Handshake.ProofLen);
+        string? psk = mode switch
+        {
+            Handshake.ModeToken => s.TokenOf(DeviceId),
+            Handshake.ModePair => s.OpenPairKey(),
+            Handshake.ModeNew => "",
+            _ => null,
+        };
+        SessionKeys? keys = null;
+        if (epkC != null && nc != null && proof != null && psk != null
+            && CryptographicOperations.FixedTimeEquals(Handshake.Commit(epkC, nc), _commit))
+        {
+            try
+            {
+                var dh = _ecdh.Agree(epkC);
+                var th = Handshake.Transcript(_helloBytes, _challengeBytes, epkC, nc);
+                keys = Handshake.Derive(dh, mode, psk.Length == 0 ? null : psk, th);
+                CryptographicOperations.ZeroMemory(dh);
+                if (!CryptographicOperations.FixedTimeEquals(keys.Proof, proof)) keys = null;
+            }
+            catch (CryptographicException) { keys = null; }
+        }
+        _ecdh.Dispose(); _ecdh = null;
+        if (keys == null)
+        {
+            _server.LogMsg($"{DeviceName} ({Remote.Address}): не прошёл проверку ключа ({mode})");
+            SendPlain(new JsonObject { ["t"] = "error", ["code"] = "auth", ["msg"] = "Authentication failed" });
+            _ = CloseSoon();
+            return true; // CloseSoon сам закроет, а последний кадр успеет уйти
+        }
+        lock (_seqLock) _udpCipher = new PacketCipher(keys.Udp);
+        lock (_writeLock) _tx = new FrameCipher(keys.S2C);
+        _rx = new FrameCipher(keys.C2S);
+
+        switch (mode)
+        {
+            case Handshake.ModeToken: s.Touch(DeviceId, DeviceName); Accept(null, "известное устройство"); return true;
+            case Handshake.ModePair: Accept(s.Trust(DeviceId, DeviceName), "сопряжение по QR-коду"); return true;
+        }
+        if (!s.RequireApproval) { Accept(s.Trust(DeviceId, DeviceName), "подтверждение отключено"); return true; }
 
         // защита от засыпания окнами «Разрешить»: одно окно на IP и пауза после отказа
         if (!_server.TryBeginPending(this))
         {
             Send(new JsonObject { ["t"] = "error", ["code"] = "denied", ["msg"] = "Too many requests, try later" });
             _ = CloseSoon();
-            return;
+            return true;
         }
+        PairCode = keys.Sas;
         Pending = true;
         Send(new JsonObject { ["t"] = "pending" });
-        _server.LogMsg($"{DeviceName} ({Remote.Address}) просит доступ — ждём подтверждения на ПК");
+        _server.LogMsg($"{DeviceName} ({Remote.Address}) просит доступ, код {PairCode} — ждём подтверждения на ПК");
         _server.NotifyChanged();
         _ = Task.Run(async () =>
         {
@@ -183,27 +276,36 @@ public sealed class ClientSession
                 await CloseSoon();
             }
         });
+        return true;
     }
 
-    void Accept(string token, string how)
+    /// <summary>token — новый секрет устройства (только при сопряжении; уходит уже зашифрованным).</summary>
+    void Accept(string? token, string how)
     {
         var s = _server.Settings;
-        Send(new JsonObject
+        var w = new JsonObject
         {
             ["t"] = "welcome", ["proto"] = Proto.Version, ["name"] = s.EffectiveName, ["id"] = s.ServerId,
-            ["session"] = Id, ["udpPort"] = s.Port, ["token"] = token,
-        });
+            ["session"] = Id, ["udpPort"] = s.Port,
+        };
+        if (token != null) w["token"] = token;
+        Send(w);
         Ready = true;
         _server.LogMsg($"Подключено: {DeviceName} ({Remote.Address}), {how}");
         _server.NotifyChanged();
     }
 
-    /// <summary>Пакет MOVE/SCROLL из UDP или TCP.</summary>
-    public void HandlePacket(InputPacket p)
+    /// <summary>
+    /// Зашифрованный пакет MOVE/SCROLL из UDP или TCP. Возвращает true, если пакет подлинный и новый.
+    /// Чужие, подделанные, повторённые пакеты отбрасываются; адрес отправителя значения не имеет — проверяет ключ.
+    /// </summary>
+    public bool HandlePacket(ReadOnlySpan<byte> raw)
     {
-        if (!Ready) return;
+        if (!Ready) return false;
+        InputPacket p;
         lock (_seqLock)
         {
+            if (_udpCipher == null || !_udpCipher.TryOpen(raw, out p) || p.Session != Id) return false;
             if (!_haveSeq) { _haveSeq = true; _lastSeq = p.Seq; _seqWindow = 1; }
             else
             {
@@ -215,16 +317,17 @@ public sealed class ClientSession
                 }
                 else
                 {
-                    if (d <= -64) return;               // слишком старый
+                    if (d <= -64) return false;               // слишком старый
                     ulong bit = 1UL << -d;
-                    if ((_seqWindow & bit) != 0) return; // повтор
-                    _seqWindow |= bit;                   // опоздал, но не был — сдвиги складываются
+                    if ((_seqWindow & bit) != 0) return false; // повтор
+                    _seqWindow |= bit;                         // опоздал, но не был — сдвиги складываются
                 }
             }
         }
         LastInputTicks = Environment.TickCount64;
         if (p.Type == Proto.TypeMove) Input.Move(p.A, p.B);
         else if (p.Type == Proto.TypeScroll) Input.Scroll(p.A, p.B);
+        return true;
     }
 
     public void MarkUdp()
@@ -255,9 +358,26 @@ public sealed class ClientSession
         return Trim(sb.ToString().Trim(), 40);
     }
 
+    /// <summary>Сообщение телефону: после рукопожатия — зашифрованным кадром.</summary>
     public void Send(JsonObject o)
     {
-        var f = Proto.MakeJsonFrame(o);
+        var json = Proto.Json(o);
+        try
+        {
+            lock (_writeLock)
+            {
+                if (_tx != null) _stream.Write(_tx.Seal(Proto.FrameJson, json));
+                else _stream.Write(Proto.MakeFrame(Proto.FrameJson, json));
+            }
+        }
+        catch { Shutdown(); }
+    }
+
+    /// <summary>Открытый кадр — только до установки ключей (challenge, error).</summary>
+    void SendPlain(JsonObject o) => SendRaw(Proto.MakeJsonFrame(o));
+
+    void SendRaw(byte[] f)
+    {
         try { lock (_writeLock) _stream.Write(f); }
         catch { Shutdown(); }
     }
@@ -268,6 +388,7 @@ public sealed class ClientSession
         try { _closed.Cancel(); } catch { }
         Input.ReleaseAll();
         try { _tcp.Close(); } catch { }
+        try { _ecdh?.Dispose(); } catch { }
     }
 
     /// <summary>Отключить с ПК (кнопка «Отключить»).</summary>

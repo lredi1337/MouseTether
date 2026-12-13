@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -70,6 +71,7 @@ bool allow = true;
 int asked = 0;
 server.ApprovalHandler = async s => { Interlocked.Increment(ref asked); await Task.Delay(100); return allow; };
 server.Start();
+var udpTo = new IPEndPoint(IPAddress.Loopback, port);
 
 try
 {
@@ -81,17 +83,22 @@ try
         u.Client.ReceiveTimeout = 2000;
         IPEndPoint? ep = null;
         var reply = JsonNode.Parse(Encoding.UTF8.GetString(u.Receive(ref ep)))!;
-        Check((string?)reply["t"] == "server" && (int?)reply["port"] == port && (string?)reply["name"] == "SELFTEST", "обнаружение отвечает");
+        Check((string?)reply["t"] == "server" && (int?)reply["port"] == port && (string?)reply["name"] == "SELFTEST" && (int?)reply["proto"] == 2,
+            "обнаружение отвечает (proto 2)");
     }
 
-    // новое устройство: pending → разрешено → welcome с токеном
+    // новое устройство: challenge → auth (без секрета) → pending с кодом сверки → разрешено → welcome с токеном
     string token;
     uint session;
+    byte[] sniffedFirst;
     using (var c = await Client.Connect(port))
     {
-        c.SendJson(new JsonObject { ["t"] = "hello", ["proto"] = 1, ["device"] = "Test Phone", ["id"] = "dev-1", ["ver"] = "1.0" });
+        var ch = await c.Login("dev-1", "Test Phone", Handshake.ModeNew, null);
+        Check((string?)ch["t"] == "challenge" && (string?)ch["id"] == settings.ServerId, "hello → challenge с id сервера");
         var m1 = await c.Read();
-        Check((string?)m1["t"] == "pending", "новое устройство ждёт разрешения");
+        Check((string?)m1["t"] == "pending" && c.Encrypted, "новое устройство ждёт разрешения (ответ уже зашифрован)");
+        var ss = server.Sessions.FirstOrDefault();
+        Check(ss != null && ss.PairCode == c.Sas && c.Sas!.Length == 7, $"код сверки на ПК и телефоне совпадает ({c.Sas})");
         c.SendJson(new JsonObject { ["t"] = "btn", ["b"] = "left", ["a"] = "click" });
         await Task.Delay(30);
         Check(sink.Count == 0, "ввод до разрешения игнорируется");
@@ -101,28 +108,38 @@ try
         session = (uint)m2["session"]!;
         Check(asked == 1, "пользователя спросили один раз");
 
-        // UDP-движение
+        // UDP-движение: зашифровано ключом сессии
         using var udp = new UdpClient();
-        for (uint i = 1; i <= 5; i++) udp.Send(Proto.MakePacket(Proto.TypeMove, session, i, 2, 1), Proto.PacketSize, new IPEndPoint(IPAddress.Loopback, port));
-        udp.Send(Proto.MakePacket(Proto.TypeMove, session, 3, 100, 100), Proto.PacketSize, new IPEndPoint(IPAddress.Loopback, port)); // повтор seq
-        udp.Send(Proto.MakePacket(Proto.TypeMove, session + 1, 99, 100, 100), Proto.PacketSize, new IPEndPoint(IPAddress.Loopback, port)); // чужая сессия
+        void U(byte[] p) => udp.Send(p, p.Length, udpTo);
+        for (uint i = 1; i <= 5; i++) U(c.Packet(Proto.TypeMove, session, i, 2, 1));
+        U(c.Packet(Proto.TypeMove, session, 3, 100, 100)); // повтор seq
         await Task.Delay(150);
-        Check(sink.Joined == "move 2 1|move 2 1|move 2 1|move 2 1|move 2 1", "UDP: 5 сдвигов, повтор и чужая сессия отброшены: " + sink.Joined);
+        Check(sink.Joined == "move 2 1|move 2 1|move 2 1|move 2 1|move 2 1", "UDP: 5 сдвигов, повтор отброшен: " + sink.Joined);
         sink.Clear();
-        udp.Send(Proto.MakePacket(Proto.TypeMove, session, 20, 10, 0), Proto.PacketSize, new IPEndPoint(IPAddress.Loopback, port));
+
+        // подделки: чужой ключ, изменённый шифртекст, изменённый заголовок, открытый пакет v1
+        using (var alien = new PacketCipher(Handshake.Random(32))) U(alien.Seal(Proto.TypeMove, session, 40, 100, 100));
+        var t1 = c.Packet(Proto.TypeMove, session, 41, 100, 100); t1[12] ^= 1; U(t1);
+        var t2 = c.Packet(Proto.TypeMove, session, 42, 100, 100); t2[Proto.PacketSize - 1] ^= 0x80; U(t2);
+        var t3 = c.Packet(Proto.TypeMove, session, 43, 100, 100); t3[8] ^= 1; U(t3); // seq подменён — nonce и AAD не сходятся
+        var v1 = new byte[18]; v1[0] = 0xB7; v1[1] = 1; BinaryPrimitives.WriteUInt32BigEndian(v1.AsSpan(2), session); U(v1);
+        await Task.Delay(150);
+        Check(sink.Count == 0, "подделанные и чужие UDP-пакеты отброшены: " + sink.Joined);
+
+        U(c.Packet(Proto.TypeMove, session, 50, 10, 0));
         await Task.Delay(50);
-        udp.Send(Proto.MakePacket(Proto.TypeMove, session, 17, 0, 10), Proto.PacketSize, new IPEndPoint(IPAddress.Loopback, port)); // опоздал
-        udp.Send(Proto.MakePacket(Proto.TypeMove, session, 17, 0, 10), Proto.PacketSize, new IPEndPoint(IPAddress.Loopback, port)); // повтор опоздавшего
+        U(c.Packet(Proto.TypeMove, session, 47, 0, 10)); // опоздал
+        U(c.Packet(Proto.TypeMove, session, 47, 0, 10)); // повтор опоздавшего
         await Task.Delay(150);
         Check(sink.Joined == "move 10 0|move 0 10", "опоздавший пакет не теряется, его повтор — отброшен: " + sink.Joined);
 
         c.SendJson(new JsonObject { ["t"] = "ping", ["ts"] = 42 });
         var pong = await c.Read();
-        Check((string?)pong["t"] == "pong" && (long?)pong["udp"] >= 6 && (int?)pong["ts"] == 42, $"pong сообщает число UDP-пакетов ({pong["udp"]})");
+        Check((string?)pong["t"] == "pong" && (long?)pong["udp"] == 7 && (int?)pong["ts"] == 42, $"pong считает только подлинные UDP-пакеты ({pong["udp"]})");
 
         // TCP-кадр с пакетом (запасной путь) + клики, клавиши, текст
         sink.Clear();
-        c.SendFrame(Proto.FramePacket, Proto.MakePacket(Proto.TypeScroll, session, 10, 120, 0));
+        c.SendSealed(Proto.FramePacket, c.Packet(Proto.TypeScroll, session, 60, 120, 0));
         c.SendJson(new JsonObject { ["t"] = "btn", ["b"] = "right", ["a"] = "click" });
         c.SendJson(new JsonObject { ["t"] = "key", ["k"] = "с", ["m"] = new JsonArray("ctrl") });
         c.SendJson(new JsonObject { ["t"] = "text", ["s"] = "ок" });
@@ -131,38 +148,100 @@ try
         Check(sink.Joined == "wheel 120 0|btn Right down|btn Right up|key 11 down|key 43 down|key 43 up|key 11 up|char о|char к|key 12 down",
             "TCP: прокрутка, правый клик, Ctrl+С, текст, Alt: " + sink.Joined);
         sink.Clear();
+        sniffedFirst = c.Sniffed;
     } // разрыв без bye
     await Task.Delay(300);
     Check(sink.Joined == "key 12 up", "при разрыве удерживаемый Alt отпущен: " + sink.Joined);
     Check(server.Sessions.Length == 0, "сессия удалена");
+    Check(!Contains(sniffedFirst, Encoding.UTF8.GetBytes(token)) && !Contains(sniffedFirst, Encoding.UTF8.GetBytes("ctrl")) &&
+          !Contains(sniffedFirst, Encoding.UTF8.GetBytes("\"text\"")), "в перехваченном трафике сопряжения нет ни токена, ни нажатий");
 
-    // повторное подключение с токеном — без вопроса
+    // повторное подключение: вход по запросу-ответу, токен по сети не идёт
+    byte[] helloFrame, authFrame, sniffed;
     using (var c = await Client.Connect(port))
     {
-        c.SendJson(new JsonObject { ["t"] = "hello", ["proto"] = 1, ["device"] = "Test Phone", ["id"] = "dev-1", ["token"] = token });
+        await c.Login("dev-1", "Test Phone", Handshake.ModeToken, token);
         var m = await c.Read();
-        Check((string?)m["t"] == "welcome" && (string?)m["token"] == token && asked == 1, "известное устройство пускается сразу");
+        Check((string?)m["t"] == "welcome" && m["token"] == null && asked == 1, "известное устройство пускается сразу, без нового токена");
         c.SendJson(new JsonObject { ["t"] = "text", ["s"] = 123 });    // поле не того типа
         c.SendJson(new JsonObject { ["t"] = "key", ["k"] = new JsonArray() });
         c.SendJson(new JsonObject { ["t"] = "ping", ["ts"] = 7 });
         var pg = await c.Read();
         Check((string?)pg["t"] == "pong", "сообщение с полем не того типа не рвёт соединение");
         c.SendJson(new JsonObject { ["t"] = "bye" });
+        helloFrame = c.SentFrames[0];
+        authFrame = c.SentFrames[1];
+        sniffed = c.Sniffed;
     }
+    Check(!Contains(sniffed, Encoding.UTF8.GetBytes(token)), "токен не передаётся при входе");
 
-    // чужой токен + отказ
-    allow = false;
+    // перехваченные hello и auth, отправленные заново, не пускают: у сервера новый nonce и ключ ECDH
+    await Task.Delay(100);
     using (var c = await Client.Connect(port))
     {
-        c.SendJson(new JsonObject { ["t"] = "hello", ["proto"] = 1, ["device"] = "Stranger", ["id"] = "dev-1", ["token"] = "wrong" });
+        c.SendRaw(helloFrame);
+        var ch = await c.Read();
+        c.SendRaw(authFrame);
+        var m = await c.Read();
+        Check((string?)ch["t"] == "challenge" && (string?)m["t"] == "error" && (string?)m["code"] == "auth", "повтор перехваченного входа → error auth");
+        Check(await c.IsClosed(), "…и соединение закрыто");
+    }
+
+    // id телефона известен, токен — нет
+    using (var c = await Client.Connect(port))
+    {
+        await c.Login("dev-1", "Stranger", Handshake.ModeToken, "wrong");
+        var m = await c.Read();
+        Check((string?)m["t"] == "error" && (string?)m["code"] == "auth", "чужой токен → error auth, без окна «Разрешить»");
+    }
+    // токен из v1 открытым текстом: старый клиент сразу получает error proto
+    using (var c = await Client.Connect(port))
+    {
+        c.SendJson(new JsonObject { ["t"] = "hello", ["proto"] = 1, ["device"] = "Old", ["id"] = "dev-1", ["token"] = token });
+        var m = await c.Read();
+        Check((string?)m["t"] == "error" && (string?)m["code"] == "proto", "hello v1 с настоящим токеном → error proto");
+    }
+    // ключ раскрыт не тот, что обещан в commit (подмена посредником)
+    using (var c = await Client.Connect(port))
+    {
+        c.BreakCommit = true;
+        await c.Login("dev-1", "Test Phone", Handshake.ModeToken, token);
+        var m = await c.Read();
+        Check((string?)m["t"] == "error" && (string?)m["code"] == "auth", "ключ не совпал с commit → error auth");
+    }
+
+    // испорченный зашифрованный кадр рвёт соединение; открытый кадр после рукопожатия — тоже
+    sink.Clear();
+    using (var c = await Client.Connect(port))
+    {
+        await c.Login("dev-1", "Test Phone", Handshake.ModeToken, token);
+        await c.Read();
+        c.TamperNext = true;
+        c.SendJson(new JsonObject { ["t"] = "key", ["k"] = "a" });
+        Check(await c.IsClosed() && sink.Count == 0, "изменённый TCP-кадр → соединение разорвано, клавиша не нажата: " + sink.Joined);
+    }
+    using (var c = await Client.Connect(port))
+    {
+        await c.Login("dev-1", "Test Phone", Handshake.ModeToken, token);
+        await c.Read();
+        c.SendRaw(Proto.MakeJsonFrame(new JsonObject { ["t"] = "key", ["k"] = "a" }));
+        Check(await c.IsClosed() && sink.Count == 0, "открытый кадр после рукопожатия → соединение разорвано");
+    }
+
+    // новое устройство + отказ
+    allow = false;
+    await Task.Delay(200);
+    using (var c = await Client.Connect(port))
+    {
+        await c.Login("dev-x", "Stranger", Handshake.ModeNew, null);
         var m1 = await c.Read();
         var m2 = await c.Read();
-        Check((string?)m1["t"] == "pending" && (string?)m2["t"] == "error" && (string?)m2["code"] == "denied", "поддельный токен → запрос → отказ");
+        Check((string?)m1["t"] == "pending" && (string?)m2["t"] == "error" && (string?)m2["code"] == "denied", "новое устройство → запрос → отказ");
     }
     int askedBefore = asked;
     using (var c = await Client.Connect(port))
     {
-        c.SendJson(new JsonObject { ["t"] = "hello", ["proto"] = 1, ["device"] = "Stranger", ["id"] = "dev-x" });
+        await c.Login("dev-y", "Stranger", Handshake.ModeNew, null);
         var m = await c.Read();
         Check((string?)m["t"] == "error" && asked == askedBefore, "после отказа тот же IP 30 с не может снова вызвать окно «Разрешить»");
     }
@@ -175,19 +254,27 @@ try
     // ключ из QR-кода: пока QR не показан — не действует
     using (var c = await Client.Connect(port))
     {
-        c.SendJson(new JsonObject { ["t"] = "hello", ["proto"] = 1, ["device"] = "QR Phone", ["id"] = "dev-qr0", ["pair"] = settings.PairKey });
+        var ch = await c.Login("dev-qr0", "QR Phone", Handshake.ModePair, settings.PairKey);
         var m = await c.Read();
-        Check((string?)m["t"] != "welcome", "ключ из QR-кода не действует, если QR не открывали");
+        Check((bool?)ch["pair"] == false && (string?)m["t"] == "error", "ключ из QR-кода не действует, если QR не открывали");
     }
     settings.OpenPairWindow(TimeSpan.FromMinutes(1));
     using (var c = await Client.Connect(port))
     {
-        c.SendJson(new JsonObject { ["t"] = "hello", ["proto"] = 1, ["device"] = "QR Phone", ["id"] = "dev-qr", ["pair"] = settings.PairKey });
+        await c.Login("dev-qr1", "QR Phone", Handshake.ModePair, "0123456789abcdef0123456789abcdef");
         var m = await c.Read();
-        Check((string?)m["t"] == "welcome" && settings.IsTrusted("dev-qr", (string?)m["token"]), "ключ из QR-кода → сразу доверенное устройство");
+        Check((string?)m["t"] == "error" && (string?)m["code"] == "auth", "неверный ключ из QR → error auth");
+    }
+    using (var c = await Client.Connect(port))
+    {
+        var ch = await c.Login("dev-qr", "QR Phone", Handshake.ModePair, settings.PairKey);
+        var m = await c.Read();
+        Check((bool?)ch["pair"] == true && (string?)m["t"] == "welcome" && settings.IsTrusted("dev-qr", (string?)m["token"]),
+            "ключ из QR-кода → сразу доверенное устройство");
+        Check(!Contains(c.Sniffed, Encoding.UTF8.GetBytes(settings.PairKey)), "ключ из QR-кода по сети не передаётся");
     }
 
-    // старая версия протокола
+    // чужая версия протокола
     using (var c = await Client.Connect(port))
     {
         c.SendJson(new JsonObject { ["t"] = "hello", ["proto"] = 99, ["id"] = "x" });
@@ -210,12 +297,23 @@ try
         for (int i = 0; i < 7; i++) { c.SendJson(new JsonObject { ["t"] = "ping", ["ts"] = i }); await Task.Delay(1000); }
         Check(server.Sessions.Length == 0, "пинги без hello не держат соединение");
     }
+
+    // hello без auth: рукопожатие не завершено за 10 с — отключение, даже если клиент шлёт пинги
+    using (var c = await Client.Connect(port))
+    {
+        c.SendJson(new JsonObject { ["t"] = "hello", ["proto"] = 2, ["id"] = "dev-slow", ["commit"] = Proto.B64(Handshake.Random(32)) });
+        await c.Read();
+        for (int i = 0; i < 11; i++) { c.SendJson(new JsonObject { ["t"] = "ping", ["ts"] = i }); await Task.Delay(1000); }
+        Check(server.Sessions.Length == 0, "незавершённое рукопожатие не держит соединение дольше 10 с");
+    }
 }
 catch (Exception ex)
 {
     Check(false, "исключение: " + ex);
 }
 finally { server.Stop(); }
+
+static bool Contains(byte[] hay, byte[] needle) => hay.AsSpan().IndexOf(needle) >= 0;
 
 // ───────── 4. Настоящий курсор ─────────
 Console.WriteLine("Курсор Windows (двигается и возвращается на место):");
@@ -262,11 +360,24 @@ sealed class Recorder : IInputSink
     public void Unicode(char c) => Add($"char {c}");
 }
 
+/// <summary>Телефон для самопроверки: рукопожатие v2, шифрованные кадры, запись всего трафика («перехват»).</summary>
 sealed class Client : IDisposable
 {
     readonly TcpClient _tcp;
     readonly NetworkStream _s;
+    readonly MemoryStream _sniff = new();
+    FrameCipher? _tx, _rx;
+    PacketCipher? _udp;
     Client(TcpClient t) { _tcp = t; _tcp.NoDelay = true; _s = t.GetStream(); }
+
+    public List<byte[]> SentFrames { get; } = new();
+    public byte[] Sniffed { get { lock (_sniff) return _sniff.ToArray(); } }
+    public string? Sas { get; private set; }
+    public bool Encrypted { get; private set; }
+    /// <summary>Испортить следующий шифрованный кадр.</summary>
+    public bool TamperNext;
+    /// <summary>Раскрыть в auth не тот ключ, что обещан в hello.</summary>
+    public bool BreakCommit;
 
     public static async Task<Client> Connect(int port)
     {
@@ -275,10 +386,59 @@ sealed class Client : IDisposable
         return new Client(t);
     }
 
-    public void SendFrame(byte kind, byte[] payload) => _s.Write(Proto.MakeFrame(kind, payload));
-    public void SendJson(JsonObject o) => SendFrame(Proto.FrameJson, Encoding.UTF8.GetBytes(o.ToJsonString()));
+    public void SendRaw(byte[] f)
+    {
+        lock (_sniff) _sniff.Write(f);
+        SentFrames.Add(f);
+        _s.Write(f);
+    }
 
-    public async Task<JsonNode> Read()
+    public void SendJson(JsonObject o)
+    {
+        var j = Proto.Json(o);
+        if (_tx != null) SendSealed(Proto.FrameJson, j);
+        else SendRaw(Proto.MakeFrame(Proto.FrameJson, j));
+    }
+
+    public void SendSealed(byte kind, byte[] data)
+    {
+        var f = _tx!.Seal(kind, data);
+        if (TamperNext) { TamperNext = false; f[^1] ^= 1; }
+        SendRaw(f);
+    }
+
+    public byte[] Packet(byte type, uint session, uint seq, float a, float b) => _udp!.Seal(type, session, seq, a, b);
+
+    /// <summary>hello → challenge → auth. Возвращает challenge (или error, если сервер ответил им).</summary>
+    public async Task<JsonNode> Login(string id, string device, string mode, string? psk)
+    {
+        using var ecdh = new EcdhKey();
+        var nc = Handshake.Random(Handshake.NonceLen);
+        var epk = ecdh.Public;
+        var hello = Proto.Json(new JsonObject
+        {
+            ["t"] = "hello", ["proto"] = Proto.Version, ["app"] = "SelfTest", ["ver"] = "2", ["device"] = device, ["id"] = id,
+            ["commit"] = Proto.B64(Handshake.Commit(epk, nc)),
+        });
+        SendRaw(Proto.MakeFrame(Proto.FrameJson, hello));
+        var (_, chBytes) = await ReadFrame();
+        var ch = JsonNode.Parse(Encoding.UTF8.GetString(chBytes))!;
+        if ((string?)ch["t"] != "challenge") return ch;
+        var dh = ecdh.Agree(Proto.FromB64((string?)ch["epk"], Handshake.PubLen)!);
+        if (BreakCommit) { using var other = new EcdhKey(); epk = other.Public; }
+        var keys = Handshake.Derive(dh, mode, psk, Handshake.Transcript(hello, chBytes, epk, nc));
+        SendJson(new JsonObject
+        {
+            ["t"] = "auth", ["mode"] = mode, ["epk"] = Proto.B64(epk), ["nc"] = Proto.B64(nc), ["proof"] = Proto.B64(keys.Proof),
+        });
+        _tx = new FrameCipher(keys.C2S);
+        _rx = new FrameCipher(keys.S2C);
+        _udp = new PacketCipher(keys.Udp);
+        Sas = keys.Sas;
+        return ch;
+    }
+
+    async Task<(byte[] head, byte[] data)> ReadFrame()
     {
         using var cts = new CancellationTokenSource(3000);
         var head = new byte[3];
@@ -286,7 +446,29 @@ sealed class Client : IDisposable
         int len = BinaryPrimitives.ReadUInt16BigEndian(head.AsSpan(1));
         var buf = new byte[len];
         await _s.ReadExactlyAsync(buf, cts.Token);
-        return JsonNode.Parse(Encoding.UTF8.GetString(buf))!;
+        lock (_sniff) { _sniff.Write(head); _sniff.Write(buf); }
+        return (head, buf);
+    }
+
+    public async Task<JsonNode> Read()
+    {
+        var (head, data) = await ReadFrame();
+        if (head[0] == Proto.FrameSealed)
+        {
+            if (_rx == null || !_rx.TryOpen(head, data, out _, out data)) throw new InvalidDataException("кадр не расшифровался");
+            Encrypted = true;
+        }
+        return JsonNode.Parse(Encoding.UTF8.GetString(data))!;
+    }
+
+    /// <summary>Сервер закрыл соединение (в течение 2 с).</summary>
+    public async Task<bool> IsClosed()
+    {
+        using var cts = new CancellationTokenSource(2000);
+        var b = new byte[256];
+        try { while (true) if (await _s.ReadAsync(b, cts.Token) == 0) return true; }
+        catch (OperationCanceledException) { return false; }
+        catch (IOException) { return true; }
     }
 
     public void Dispose() => _tcp.Dispose();

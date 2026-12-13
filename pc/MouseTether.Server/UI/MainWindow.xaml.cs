@@ -123,7 +123,7 @@ public partial class MainWindow : Window
 
     Task<bool> AskApproval(ClientSession s) => Dispatcher.Invoke(() =>
     {
-        var w = new PairWindow(s.DeviceName, s.Remote.Address.ToString(), s.Closed);
+        var w = new PairWindow(s.DeviceName, s.Remote.Address.ToString(), s.PairCode ?? "", s.Closed);
         w.Show();
         System.Media.SystemSounds.Asterisk.Play();
         return w.Result;

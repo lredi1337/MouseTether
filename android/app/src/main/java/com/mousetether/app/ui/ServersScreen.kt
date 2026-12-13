@@ -103,8 +103,8 @@ fun ServersScreen(settings: Settings, autoConnect: Boolean, onConnectStarted: ()
         // состояние подключения
         when (val st = state) {
             is Remote.State.Connecting -> StatusCard(true, "Подключаемся к ${st.server.name}…", st.server.key)
-            is Remote.State.Pending -> StatusCard(true, "Подтвердите на компьютере",
-                "На экране ${st.server.name} появилось окно — нажмите «Разрешить». Это нужно один раз.")
+            is Remote.State.Pending -> StatusCard(true, "Код ${st.code} — подтвердите на компьютере",
+                "На экране ${st.server.name} появилось окно. Если код в нём такой же — нажмите «Разрешить». Это нужно один раз.")
             is Remote.State.Failed -> StatusCard(false, st.message, "Нажмите на компьютер в списке, чтобы попробовать снова.")
             else -> {}
         }

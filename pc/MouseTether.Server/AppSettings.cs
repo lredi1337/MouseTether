@@ -109,12 +109,19 @@ public sealed class AppSettings
 
     // ── доверенные устройства (вызываются из сетевых потоков) ──
 
-    public bool IsPairKey(string? key)
+    /// <summary>Ключ из QR-кода, если окно сопряжения открыто (иначе null). В протоколе v2 сам ключ не передаётся — из него выводятся ключи сессии.</summary>
+    public string? OpenPairKey()
     {
-        if (string.IsNullOrEmpty(key) || Environment.TickCount64 > PairKeyValidUntil) return false;
-        string pk;
-        lock (_lock) pk = PairKey;
-        return CryptographicOperations.FixedTimeEquals(System.Text.Encoding.UTF8.GetBytes(pk), System.Text.Encoding.UTF8.GetBytes(key));
+        if (Environment.TickCount64 > PairKeyValidUntil) return null;
+        lock (_lock) return PairKey;
+    }
+
+    public bool IsPairWindowOpen => Environment.TickCount64 <= PairKeyValidUntil;
+
+    /// <summary>Токен доверенного устройства (секрет для входа по запросу-ответу) или null.</summary>
+    public string? TokenOf(string id)
+    {
+        lock (_lock) return Trusted.Find(x => x.Id == id)?.Token;
     }
 
     public bool IsTrusted(string id, string? token)

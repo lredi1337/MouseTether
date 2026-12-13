@@ -143,15 +143,11 @@ public sealed class InputServer : IDisposable
             try { n = sock.ReceiveFrom(buf, ref from); }
             catch (SocketException) { if (_udp != sock) break; continue; }
             catch { break; }
-            if (!Proto.TryParse(buf.AsSpan(0, n), out var p)) continue;
+            if (!Proto.TryHeader(buf.AsSpan(0, n), out uint session, out _)) continue;
             ClientSession? s;
-            lock (_lock) s = _sessions.Find(x => x.Id == p.Session);
-            if (s == null) continue;
-            // пакет должен прийти с того же IP, что и TCP-соединение
-            var ip = ((IPEndPoint)from).Address;
-            if (!ip.Equals(s.Remote.Address) && !IPAddress.IsLoopback(s.Remote.Address)) continue;
-            s.MarkUdp();
-            s.HandlePacket(p);
+            lock (_lock) s = _sessions.Find(x => x.Id == session);
+            // подлинность проверяет ключ сессии (AES-GCM), а не адрес отправителя
+            if (s != null && s.HandlePacket(buf.AsSpan(0, n))) s.MarkUdp();
         }
     }
 
@@ -163,6 +159,8 @@ public sealed class InputServer : IDisposable
             if (now - s.LastRxTicks > 6000) s.Shutdown(); // RemoveSession вызовет цикл чтения
             // без hello за 5 с — не клиент MouseTether (или попытка занять место)
             else if (!s.HelloSeen && (DateTime.Now - s.ConnectedAt).TotalMilliseconds > 5000) s.Shutdown();
+            // рукопожатие (hello → challenge → auth) должно завершиться за 10 с
+            else if (!s.Keyed && (DateTime.Now - s.ConnectedAt).TotalMilliseconds > 10000) s.Shutdown();
         }
     }
 

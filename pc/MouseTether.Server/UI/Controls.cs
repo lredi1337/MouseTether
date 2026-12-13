@@ -100,7 +100,7 @@ public sealed class PairWindow : Window
 
     public Task<bool> Result => _tcs.Task;
 
-    public PairWindow(string device, string address, CancellationToken closed)
+    public PairWindow(string device, string address, string code, CancellationToken closed)
     {
         Title = "MouseTether — новое устройство";
         Width = 400;
@@ -132,8 +132,22 @@ public sealed class PairWindow : Window
         root.Children.Add(new TextBlock
         {
             Text = "Хочет управлять мышью и клавиатурой этого компьютера. Разрешайте только своему телефону — дальше он будет подключаться без вопросов.",
-            TextWrapping = TextWrapping.Wrap, LineHeight = 20, Margin = new Thickness(0, 0, 0, 16),
+            TextWrapping = TextWrapping.Wrap, LineHeight = 20, Margin = new Thickness(0, 0, 0, 12),
         });
+        if (code.Length > 0)
+        {
+            // код сверки: совпадает на телефоне и здесь, только если соединение никто не подменил
+            root.Children.Add(new TextBlock { Text = "Код на телефоне должен быть таким же:", Style = (Style)FindResource("Dim") });
+            root.Children.Add(new TextBlock
+            {
+                Text = code, FontSize = 30, FontWeight = FontWeights.SemiBold, FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                Margin = new Thickness(0, 2, 0, 4),
+            });
+            root.Children.Add(new TextBlock
+            {
+                Text = "Если код другой — нажмите «Запретить».", Style = (Style)FindResource("Dim"), Margin = new Thickness(0, 0, 0, 16),
+            });
+        }
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
         _deny = new TextBlock();
         // «Разрешить» слева, «Запретить» — у края (там, куда случайно попадает курсор у часов)
