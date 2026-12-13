@@ -175,7 +175,8 @@ public sealed class WinInput : IInputSink
     }
 
     /// <summary>Пиксель → 0..65535 так, чтобы Windows вернула ровно этот пиксель.</summary>
-    static int ToAbs(int px, int size) => (int)(((long)px * 65536 + size / 2) / size);
+    // Windows считает пиксель как floor(a·size/65536), поэтому округляем вверх.
+    static int ToAbs(int px, int size) => (int)Math.Min(65535, ((long)px * 65536 + size - 1) / size);
 
     public void Wheel(int vertical, int horizontal)
     {
@@ -199,7 +200,12 @@ public sealed class WinInput : IInputSink
         uint flags = down ? 0 : KEYEVENTF_KEYUP;
         if (KeyMap.IsExtended(vk)) flags |= KEYEVENTF_EXTENDEDKEY;
         // скан-код нужен играм и программам, которые читают его вместо VK
-        ushort scan = (ushort)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+        ushort scan = vk switch
+        {
+            0x2C => 0x37, // PrintScreen = E0 37
+            0x13 => 0x45, // Pause
+            _ => (ushort)(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) & 0xFF),
+        };
         SendKey(new KEYBDINPUT { wVk = vk, wScan = scan, dwFlags = flags });
     }
 

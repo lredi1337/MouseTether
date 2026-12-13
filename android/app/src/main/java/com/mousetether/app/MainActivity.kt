@@ -1,13 +1,19 @@
 package com.mousetether.app
 
+import android.annotation.SuppressLint
 import android.content.Intent
+import android.graphics.Color
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -26,14 +32,17 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var settings: Settings
     private var padVisible = false
-    /** Автоподключение к последнему ПК — один раз за запуск. */
-    private var autoConnectDone = false
+    /** Автоподключение к последнему ПК — один раз за запуск и только пока пользователь сам ничего не выбрал. */
+    private val auto = mutableStateOf(true)
+    /** Ссылка mousetether://, которую нужно подтвердить. */
+    private val pendingLink = mutableStateOf<ServerInfo?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        // приложение всегда тёмное — значки строки состояния светлые и в светлой теме телефона
+        enableEdgeToEdge(SystemBarStyle.dark(Color.TRANSPARENT), SystemBarStyle.dark(Color.TRANSPARENT))
         settings = Settings(this)
-        autoConnectDone = savedInstanceState?.getBoolean("auto") ?: false
+        auto.value = savedInstanceState?.getBoolean("auto") ?: true
         val fromHistory = intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
         if (savedInstanceState == null && !fromHistory) handleIntent(intent)
 
@@ -41,7 +50,8 @@ class MainActivity : ComponentActivity() {
             MouseTetherTheme {
                 val state by Remote.state.collectAsState()
                 var showSettings by rememberSaveable { mutableStateOf(false) }
-                var auto by rememberSaveable { mutableStateOf(!autoConnectDone) }
+                var autoConnect by auto
+                val link by pendingLink
                 val onPad = state is Remote.State.Connected || (state as? Remote.State.Connecting)?.attempt?.let { it > 0 } == true
 
                 BackHandler(enabled = showSettings) { showSettings = false }
@@ -57,9 +67,24 @@ class MainActivity : ComponentActivity() {
                     showSettings -> SettingsScreen(settings, onBack = { showSettings = false })
                     onPad -> PadScreen(settings, onOpenSettings = { showSettings = true })
                     else -> ServersScreen(
-                        settings, autoConnect = auto,
-                        onAutoConnected = { auto = false; autoConnectDone = true },
+                        settings, autoConnect = autoConnect,
+                        onConnectStarted = { autoConnect = false },
                         onOpenSettings = { showSettings = true },
+                    )
+                }
+
+                link?.let { l ->
+                    AlertDialog(
+                        onDismissRequest = { pendingLink.value = null },
+                        title = { Text("Подключиться к компьютеру?") },
+                        text = {
+                            Text(
+                                "${l.host}:${l.port}\n\nОткрывайте такие ссылки только из QR-кода вашей программы MouseTether: " +
+                                    "всё, что вы наберёте, получит этот компьютер.",
+                            )
+                        },
+                        confirmButton = { TextButton(onClick = { pendingLink.value = null; connectLink(l) }) { Text("Подключиться") } },
+                        dismissButton = { TextButton(onClick = { pendingLink.value = null }) { Text("Отмена") } },
                     )
                 }
             }
@@ -68,7 +93,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        outState.putBoolean("auto", autoConnectDone)
+        outState.putBoolean("auto", auto.value)
     }
 
     override fun onResume() {
@@ -85,16 +110,24 @@ class MainActivity : ComponentActivity() {
     private fun handleIntent(intent: Intent?) {
         val uri = intent?.data ?: return
         if (uri.scheme != "mousetether") return
-        val host = uri.host ?: return
-        val port = if (uri.port > 0) uri.port else Proto.DEFAULT_PORT
-        val s = ServerInfo(host, host, port, source = ServerInfo.Source.Manual, pairKey = uri.getQueryParameter("k"))
-        settings.addManual(s)
-        if (port != settings.port) settings.port = port
-        autoConnectDone = true
+        val host = uri.host?.takeIf { it.isNotBlank() } ?: return
+        val port = if (uri.port in 1..65535) uri.port else Proto.DEFAULT_PORT
+        val key = uri.getQueryParameter("k")?.takeIf { it.isNotBlank() }
+        val s = ServerInfo(host, host, port, source = ServerInfo.Source.Manual, pairKey = key)
+        auto.value = false
+        // QR-код с ключом — это сопряжение, его подтверждает сам ключ. Ссылку без ключа или смену
+        // уже подключённого компьютера (её мог подсунуть любой сайт) — спрашиваем.
+        val switching = Remote.isConnected && (Remote.state.value as? Remote.State.Connected)?.server?.key != s.key
+        if (key == null || switching) pendingLink.value = s else connectLink(s)
+    }
+
+    private fun connectLink(s: ServerInfo) {
+        settings.addManual(s.copy(pairKey = null))
         Remote.connect(settings, s)
     }
 
     /** Кнопки громкости телефона управляют громкостью ПК, пока открыт тачпад. */
+    @SuppressLint("RestrictedApi") // ложное срабатывание lint на ComponentActivity.dispatchKeyEvent
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val code = event.keyCode
         if (padVisible && settings.volumeKeys && Remote.isConnected &&

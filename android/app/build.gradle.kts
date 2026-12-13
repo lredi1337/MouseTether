@@ -15,12 +15,13 @@ android {
         applicationId = "com.mousetether.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
     }
 
     // Ключ релиза вне репозитория: файл из MOUSETETHER_SIGNING или ~/.mousetether-signing/keystore.properties
-    // (storeFile, storePassword, keyAlias, keyPassword). Без него релиз подписывается отладочным ключом.
+    // (storeFile, storePassword, keyAlias, keyPassword). Без него релиз не собирается: APK с отладочной
+    // подписью не встанет поверх настоящего. Для проверки можно разрешить явно: -PallowDebugSigning
     val signingFile = (System.getenv("MOUSETETHER_SIGNING")?.let { file(it) }
         ?: File(System.getProperty("user.home"), ".mousetether-signing/keystore.properties"))
     val releaseSigning = if (signingFile.isFile) {
@@ -36,7 +37,8 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = releaseSigning ?: signingConfigs.getByName("debug")
+            signingConfig = releaseSigning
+                ?: if (project.hasProperty("allowDebugSigning")) signingConfigs.getByName("debug") else null
         }
     }
 
@@ -48,6 +50,13 @@ android {
     buildFeatures {
         compose = true
     }
+}
+
+// релиз без ключа — ошибка, а не тихая отладочная подпись
+gradle.taskGraph.whenReady {
+    val wantsRelease = allTasks.any { it.project == project && it.name.contains("Release") && (it.name.startsWith("assemble") || it.name.startsWith("bundle") || it.name.startsWith("package")) }
+    if (wantsRelease && android.buildTypes.getByName("release").signingConfig == null)
+        throw GradleException("Нет ключа подписи релиза (~/.mousetether-signing/keystore.properties или MOUSETETHER_SIGNING). Для проверки: -PallowDebugSigning")
 }
 
 kotlin {

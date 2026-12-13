@@ -24,6 +24,8 @@ interface KeySink {
     fun key(name: String)
     /** Символ, набранный при активных Ctrl/Alt/Win: true — обработан как сочетание. */
     fun comboChar(c: Char): Boolean
+    /** Клавиша с модификаторами с физической (Bluetooth/USB) клавиатуры телефона. */
+    fun hardwareKey(name: String, mods: List<String>)
 }
 
 /**
@@ -59,17 +61,28 @@ class KeyboardCapture(context: Context) : View(context) {
 
     fun show() {
         requestFocus()
-        imm.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+        // сразу после requestFocus поле ещё не стало «текущим» для клавиатуры — показываем следующим кадром
+        post { imm.showSoftInput(this, 0) }
     }
 
     fun hide() {
+        forget()
         imm.hideSoftInputFromWindow(windowToken, 0)
     }
 
-    /** Забыть набранное (после Enter, сочетания клавиш, слишком длинного буфера). */
-    private fun reset() {
+    /**
+     * Курсор на ПК ушёл в другое место (клик, стрелки, Home…): то, что набрано раньше, больше не перед ним.
+     * Без этого автозамена следующего слова стёрла бы чужие символы.
+     */
+    fun forget() = postReset()
+
+    /** Забыть набранное. keepTail — оставить конец текста как контекст для подсказок (длинный буфер). */
+    private fun reset(keepTail: Boolean = false) {
+        val tail = if (keepTail) sent.takeLast(24).let { t -> t.substring(t.indexOf(' ').let { if (it in 0 until t.length - 1) it + 1 else 0 }) } else ""
         editable.clear()
-        sent = ""
+        editable.append(tail)
+        Selection.setSelection(editable, editable.length)
+        sent = tail
         connection?.let { imm.restartInput(this) }
     }
 
@@ -79,6 +92,9 @@ class KeyboardCapture(context: Context) : View(context) {
         resetPosted = true
         handler.post { resetPosted = false; reset() }
     }
+
+    /** Пока клавиатура составляет слово, сбрасывать нельзя: она пришлёт его заново целиком (дубль). */
+    private val composing get() = BaseInputConnection.getComposingSpanStart(editable) != -1
 
     /** Сравнить текст поля с отправленным и дослать разницу. */
     private fun sync() {
@@ -90,7 +106,8 @@ class KeyboardCapture(context: Context) : View(context) {
         while (p < max && now[p] == sent[p]) p++
         // не режем суррогатную пару пополам
         if (p > 0 && Character.isHighSurrogate(now[p - 1])) p--
-        val removed = sent.length - p
+        // Windows стирает Backspace'ом символ целиком (эмодзи — это 2+ UTF-16), поэтому считаем кодовые точки
+        val removed = sent.codePointCount(p, sent.length)
         val added = now.substring(p)
         // сочетание: один новый символ при активном модификаторе
         if (removed == 0 && added.length == 1 && s.comboChar(added[0])) {
@@ -101,7 +118,8 @@ class KeyboardCapture(context: Context) : View(context) {
         if (removed > 0) s.backspace(removed)
         if (added.isNotEmpty()) s.text(added)
         sent = now
-        if (added.contains('\n') || now.length > 200) postReset()
+        if (added.contains('\n')) postReset()
+        else if (now.length > 200 && !composing && !resetPosted) handler.post { reset(keepTail = true) }
     }
 
     private inner class Conn : BaseInputConnection(this@KeyboardCapture, true) {
@@ -138,7 +156,11 @@ class KeyboardCapture(context: Context) : View(context) {
             when (event.keyCode) {
                 KeyEvent.KEYCODE_DEL -> {
                     val cursor = Selection.getSelectionStart(editable)
-                    if (cursor > 0) { editable.delete(cursor - 1, cursor); sync() } else sink?.backspace(1)
+                    if (cursor > 0) {
+                        // эмодзи — целиком, не половину суррогатной пары
+                        val from = Character.offsetByCodePoints(editable, cursor, -1)
+                        editable.delete(from, cursor); sync()
+                    } else sink?.backspace(1)
                 }
                 KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> { sink?.key("enter"); postReset() }
                 KeyEvent.KEYCODE_FORWARD_DEL -> sink?.key("delete")
@@ -153,8 +175,10 @@ class KeyboardCapture(context: Context) : View(context) {
                 else -> {
                     val c = event.unicodeChar
                     if (c != 0) {
-                        val ch = c.toChar()
-                        if (sink?.comboChar(ch) != true) sink?.text(ch.toString())
+                        // цифры и знаки, которые клавиатура шлёт событиями, — в поле, чтобы следующая правка посчиталась верно
+                        val cursor = Selection.getSelectionStart(editable).coerceAtLeast(0)
+                        editable.insert(cursor, String(Character.toChars(c)))
+                        sync()
                     }
                 }
             }
@@ -164,5 +188,46 @@ class KeyboardCapture(context: Context) : View(context) {
         override fun performEditorAction(actionCode: Int): Boolean {
             sink?.key("enter"); postReset(); return true
         }
+    }
+
+    // ── физическая клавиатура, подключённая к телефону ──
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        val s = sink ?: return super.onKeyDown(keyCode, event)
+        val name = HW_KEYS[keyCode]
+        val mods = buildList {
+            if (event.isCtrlPressed) add("ctrl")
+            if (event.isAltPressed) add("alt")
+            if (event.isMetaPressed) add("win")
+            if (event.isShiftPressed && (name != null || size > 0)) add("shift")
+        }
+        if (name != null) { s.hardwareKey(name, mods); forget(); return true }
+        val plain = event.getUnicodeChar(event.metaState and (KeyEvent.META_SHIFT_MASK or KeyEvent.META_CAPS_LOCK_ON))
+        if (plain == 0) return super.onKeyDown(keyCode, event)
+        if (mods.any { it != "shift" }) {
+            s.hardwareKey(String(Character.toChars(event.getUnicodeChar(0).takeIf { it != 0 } ?: plain)).lowercase(), mods)
+            forget()
+        } else {
+            s.text(String(Character.toChars(plain)))
+        }
+        return true
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent) = if (sink != null && (HW_KEYS.containsKey(keyCode) || event.unicodeChar != 0)) true else super.onKeyUp(keyCode, event)
+
+    private companion object {
+        val HW_KEYS = mapOf(
+            KeyEvent.KEYCODE_DEL to "backspace", KeyEvent.KEYCODE_FORWARD_DEL to "delete",
+            KeyEvent.KEYCODE_ENTER to "enter", KeyEvent.KEYCODE_NUMPAD_ENTER to "enter",
+            KeyEvent.KEYCODE_TAB to "tab", KeyEvent.KEYCODE_ESCAPE to "esc",
+            KeyEvent.KEYCODE_DPAD_LEFT to "left", KeyEvent.KEYCODE_DPAD_RIGHT to "right",
+            KeyEvent.KEYCODE_DPAD_UP to "up", KeyEvent.KEYCODE_DPAD_DOWN to "down",
+            KeyEvent.KEYCODE_MOVE_HOME to "home", KeyEvent.KEYCODE_MOVE_END to "end",
+            KeyEvent.KEYCODE_PAGE_UP to "pgup", KeyEvent.KEYCODE_PAGE_DOWN to "pgdn",
+            KeyEvent.KEYCODE_INSERT to "insert", KeyEvent.KEYCODE_SYSRQ to "printscreen",
+            KeyEvent.KEYCODE_F1 to "f1", KeyEvent.KEYCODE_F2 to "f2", KeyEvent.KEYCODE_F3 to "f3", KeyEvent.KEYCODE_F4 to "f4",
+            KeyEvent.KEYCODE_F5 to "f5", KeyEvent.KEYCODE_F6 to "f6", KeyEvent.KEYCODE_F7 to "f7", KeyEvent.KEYCODE_F8 to "f8",
+            KeyEvent.KEYCODE_F9 to "f9", KeyEvent.KEYCODE_F10 to "f10", KeyEvent.KEYCODE_F11 to "f11", KeyEvent.KEYCODE_F12 to "f12",
+        )
     }
 }

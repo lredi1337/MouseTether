@@ -92,7 +92,7 @@ object Discovery {
     private fun toInt(b: ByteArray) = b.fold(0) { acc, x -> (acc shl 8) or (x.toInt() and 0xFF) }
     private fun toAddr(v: Int) = InetAddress.getByAddress(byteArrayOf((v ushr 24).toByte(), (v ushr 16).toByte(), (v ushr 8).toByte(), v.toByte()))
 
-    private val TETHER_PREFIXES = listOf("rndis", "ncm", "usb", "eth", "rmnet_usb")
+    private val TETHER_PREFIXES = listOf("rndis", "ncm", "usb", "eth")
 
     fun tetherSubnets(): List<Subnet> {
         val out = mutableListOf<Subnet>()

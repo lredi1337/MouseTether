@@ -71,6 +71,8 @@ fun SettingsScreen(settings: Settings, onBack: () -> Unit) {
                         port.toIntOrNull()?.takeIf { p -> p in 1024..65534 }?.let { p -> settings.port = p }
                     },
                     label = { Text("Порт (как в программе на ПК)") }, singleLine = true,
+                    isError = port.toIntOrNull()?.let { it in 1024..65534 } != true,
+                    supportingText = { if (port.toIntOrNull()?.let { it in 1024..65534 } != true) Text("От 1024 до 65534 — пока сохранён ${settings.port}") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth(),
                 )
             }

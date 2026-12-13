@@ -17,7 +17,7 @@ public sealed class InputServer : IDisposable
     Discovery? _discovery;
     CancellationTokenSource? _cts;
     Timer? _watchdog;
-    uint _nextId = (uint)Random.Shared.Next(1, int.MaxValue);
+    readonly Dictionary<IPAddress, long> _deniedUntil = new();
 
     public bool Running { get; private set; }
     public event Action? Changed;
@@ -116,9 +116,13 @@ public sealed class InputServer : IDisposable
             ClientSession s;
             lock (_lock)
             {
-                if (_sessions.Count >= 8) { c.Close(); continue; }
-                uint id = unchecked(_nextId++);
-                if (id == 0) id = unchecked(_nextId++);
+                var ip = ((IPEndPoint)c.Client.RemoteEndPoint!).Address;
+                // неподтверждённые соединения не должны занимать все места
+                int unauth = _sessions.Count(x => !x.Ready && x.Remote.Address.Equals(ip));
+                if (_sessions.Count >= 8 || unauth >= 2) { c.Close(); continue; }
+                uint id;
+                do id = BitConverter.ToUInt32(System.Security.Cryptography.RandomNumberGenerator.GetBytes(4));
+                while (id == 0 || _sessions.Exists(x => x.Id == id));
                 s = new ClientSession(this, c, id, _sink);
                 _sessions.Add(s);
             }
@@ -155,7 +159,11 @@ public sealed class InputServer : IDisposable
     {
         long now = Environment.TickCount64;
         foreach (var s in Sessions)
+        {
             if (now - s.LastRxTicks > 6000) s.Shutdown(); // RemoveSession вызовет цикл чтения
+            // без hello за 5 с — не клиент MouseTether (или попытка занять место)
+            else if (!s.HelloSeen && (DateTime.Now - s.ConnectedAt).TotalMilliseconds > 5000) s.Shutdown();
+        }
     }
 
     public void RemoveSession(ClientSession s, string reason)
@@ -165,6 +173,28 @@ public sealed class InputServer : IDisposable
         if (!removed) return;
         if (s.Ready) LogMsg($"Отключено: {s.DeviceName} ({reason})");
         NotifyChanged();
+    }
+
+    /// <summary>Можно ли показать окно «Разрешить» для этого соединения: одно на IP, не чаще раза в 30 с после отказа.</summary>
+    public bool TryBeginPending(ClientSession s)
+    {
+        lock (_lock)
+        {
+            var ip = s.Remote.Address;
+            if (_deniedUntil.TryGetValue(ip, out var until) && Environment.TickCount64 < until) return false;
+            if (_sessions.Exists(x => x != s && x.Pending && x.Remote.Address.Equals(ip))) return false;
+            if (_sessions.Count(x => x.Pending) >= 3) return false;
+            return true;
+        }
+    }
+
+    public void EndPending(ClientSession s, bool approved)
+    {
+        lock (_lock)
+        {
+            if (approved) _deniedUntil.Remove(s.Remote.Address);
+            else _deniedUntil[s.Remote.Address] = Environment.TickCount64 + 30_000;
+        }
     }
 
     /// <summary>Закрыть соединения устройства (после «Забыть»).</summary>

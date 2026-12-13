@@ -35,6 +35,14 @@ public static class Firewall
                 UseShellExecute = false, CreateNoWindow = true,
                 RedirectStandardOutput = true, RedirectStandardError = true,
             };
+            // netsh пишет в OEM-кодировке (866): без этого путь с кириллицей не совпадёт
+            try
+            {
+                System.Text.Encoding.RegisterProvider(System.Text.CodePagesEncodingProvider.Instance);
+                var oem = System.Text.Encoding.GetEncoding(System.Globalization.CultureInfo.CurrentCulture.TextInfo.OEMCodePage);
+                psi.StandardOutputEncoding = oem; psi.StandardErrorEncoding = oem;
+            }
+            catch { }
             using var p = Process.Start(psi)!;
             var outTask = p.StandardOutput.ReadToEndAsync();
             var errTask = p.StandardError.ReadToEndAsync();
@@ -55,6 +63,8 @@ public static class Firewall
     {
         string exe = Autostart.ExePath;
         string cmd =
+            // все правила для этого exe, в том числе запрещающие, которые Windows создаёт, если в её окне нажать «Отмена»
+            $"netsh advfirewall firewall delete rule name=all program=\"{exe}\" & " +
             $"netsh advfirewall firewall delete rule name=\"{RuleName}\" & " +
             $"netsh advfirewall firewall add rule name=\"{RuleName}\" dir=in action=allow program=\"{exe}\" protocol=TCP profile=any remoteip=localsubnet enable=yes & " +
             $"netsh advfirewall firewall add rule name=\"{RuleName}\" dir=in action=allow program=\"{exe}\" protocol=UDP profile=any remoteip=localsubnet enable=yes";

@@ -41,6 +41,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -125,8 +127,15 @@ fun PadScreen(settings: Settings, onOpenSettings: () -> Unit) {
         view.performHapticFeedback(if (strong) HapticFeedbackConstants.LONG_PRESS else HapticFeedbackConstants.KEYBOARD_TAP)
     }
 
+    // уходим с экрана (настройки, отключение) — залипшие клавиши на ПК отпускаем
+    DisposableEffect(Unit) { onDispose { mods.releaseAll() } }
+    // связь оборвалась — сервер уже отпустил всё сам, гасим и подсветку
+    val connectedNow = state is Remote.State.Connected
+    LaunchedEffect(connectedNow) { if (!connectedNow) { mods.locked.clear(); mods.oneShot.clear() } }
+
     fun pressKey(k: String) {
         Remote.key(k, mods.consume())
+        capture?.forget() // курсор на ПК сдвинулся — старый текст больше не перед ним
         haptic(false)
     }
 
@@ -134,11 +143,12 @@ fun PadScreen(settings: Settings, onOpenSettings: () -> Unit) {
         object : PadActions {
             override fun move(dx: Float, dy: Float) = Remote.move(dx, dy)
             override fun scroll(vertical: Float, horizontal: Float) = Remote.scroll(vertical, horizontal)
-            override fun click(button: String) = Remote.click(button)
-            override fun buttonDown() = Remote.buttonDown()
+            override fun click(button: String) { Remote.click(button); capture?.forget() }
+            override fun buttonDown() { Remote.buttonDown(); capture?.forget() }
             override fun buttonUp() = Remote.buttonUp()
-            override fun keyDown(k: String) = Remote.keyDown(k)
-            override fun keyUp(k: String) = Remote.keyUp(k)
+            // Alt, залипший кнопкой, жест трёх пальцев не трогает
+            override fun keyDown(k: String) { if (k !in mods.locked) Remote.keyDown(k) }
+            override fun keyUp(k: String) { if (k !in mods.locked) Remote.keyUp(k) }
             override fun key(k: String, mods: List<String>) = Remote.key(k, mods)
             override fun feedback(strong: Boolean) = haptic(strong)
         }
@@ -147,12 +157,20 @@ fun PadScreen(settings: Settings, onOpenSettings: () -> Unit) {
     val sink = remember {
         object : KeySink {
             override fun text(s: String) {
-                val m = mods.consume().filter { it != "shift" }
-                if (m.isEmpty()) Remote.text(s) else s.forEach { Remote.key(it.toString(), m) }
+                val shiftOnly = mods.oneShot.isNotEmpty() && mods.oneShot.all { it == "shift" }
+                when {
+                    // Shift + Enter — новая строка в мессенджерах, а не отправка
+                    shiftOnly && s == "\n" -> { mods.consume(); Remote.key("enter", listOf("shift")) }
+                    shiftOnly -> { mods.consume(); Remote.text(s.uppercase()) }
+                    // подсказка, свайп, голос — это текст, а не сочетания: модификатор ждёт следующей клавиши
+                    else -> Remote.text(s)
+                }
             }
             override fun backspace(n: Int) {
-                val m = mods.consume()
+                // Ctrl/Alt + Backspace — только одиночное стирание с клавиатуры, не правка автозамены
+                val m = if (n == 1 && mods.hasCombo) mods.consume() else emptyList()
                 repeat(n.coerceAtMost(500)) { Remote.key("backspace", m) }
+                if (m.isNotEmpty()) capture?.forget() // на ПК стёрто слово — буфер телефона больше не совпадает
             }
             override fun key(name: String) = Remote.key(name, mods.consume())
             override fun comboChar(c: Char): Boolean {
@@ -160,6 +178,7 @@ fun PadScreen(settings: Settings, onOpenSettings: () -> Unit) {
                 Remote.key(c.lowercaseChar().toString(), mods.consume())
                 return true
             }
+            override fun hardwareKey(name: String, mods: List<String>) = Remote.key(name, mods)
         }
     }
 
@@ -228,19 +247,19 @@ fun PadScreen(settings: Settings, onOpenSettings: () -> Unit) {
                 }
                 TextKey("Esc") { pressKey("esc") }
                 TextKey("Tab") { pressKey("tab") }
-                TextKey("Del") { pressKey("delete") }
-                IconKey(Icons.AutoMirrored.Filled.KeyboardArrowLeft) { pressKey("left") }
-                IconKey(Icons.Filled.KeyboardArrowUp) { pressKey("up") }
-                IconKey(Icons.Filled.KeyboardArrowDown) { pressKey("down") }
-                IconKey(Icons.AutoMirrored.Filled.KeyboardArrowRight) { pressKey("right") }
+                TextKey("Del", repeat = true) { pressKey("delete") }
+                IconKey(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "Влево") { pressKey("left") }
+                IconKey(Icons.Filled.KeyboardArrowUp, "Вверх") { pressKey("up") }
+                IconKey(Icons.Filled.KeyboardArrowDown, "Вниз") { pressKey("down") }
+                IconKey(Icons.AutoMirrored.Filled.KeyboardArrowRight, "Вправо") { pressKey("right") }
             }
             if (showKeys) {
                 Spacer(Modifier.height(6.dp))
                 KeyRow {
                     TextKey("Home") { pressKey("home") }
                     TextKey("End") { pressKey("end") }
-                    TextKey("PgUp") { pressKey("pgup") }
-                    TextKey("PgDn") { pressKey("pgdn") }
+                    TextKey("PgUp", repeat = true) { pressKey("pgup") }
+                    TextKey("PgDn", repeat = true) { pressKey("pgdn") }
                     TextKey("Ins") { pressKey("insert") }
                     TextKey("PrtSc") { pressKey("printscreen") }
                     TextKey("Меню") { pressKey("menu") }
@@ -253,12 +272,12 @@ fun PadScreen(settings: Settings, onOpenSettings: () -> Unit) {
         if (showMedia) {
             Spacer(Modifier.height(8.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                MediaKey(R.drawable.ic_prev) { pressKey("prev") }
-                MediaKey(R.drawable.ic_play_pause) { pressKey("play") }
-                MediaKey(R.drawable.ic_next) { pressKey("next") }
-                MediaKey(R.drawable.ic_vol_mute) { pressKey("mute") }
-                MediaKey(R.drawable.ic_vol_down, repeat = true) { pressKey("voldown") }
-                MediaKey(R.drawable.ic_vol_up, repeat = true) { pressKey("volup") }
+                MediaKey(R.drawable.ic_prev, "Предыдущий трек") { pressKey("prev") }
+                MediaKey(R.drawable.ic_play_pause, "Пауза / воспроизведение") { pressKey("play") }
+                MediaKey(R.drawable.ic_next, "Следующий трек") { pressKey("next") }
+                MediaKey(R.drawable.ic_vol_mute, "Без звука") { pressKey("mute") }
+                MediaKey(R.drawable.ic_vol_down, "Тише", repeat = true) { pressKey("voldown") }
+                MediaKey(R.drawable.ic_vol_up, "Громче", repeat = true) { pressKey("volup") }
             }
         }
 
@@ -295,28 +314,28 @@ private fun ModKey(label: String, oneShot: Boolean, locked: Boolean, onTap: () -
 }
 
 @Composable
-private fun TextKey(label: String, onClick: () -> Unit) {
+private fun TextKey(label: String, repeat: Boolean = false, onClick: () -> Unit) {
     Box(
         Modifier.height(42.dp).width(if (label.length > 3) 58.dp else 48.dp).clip(KeyShape).background(Ar.Card2)
-            .border(1.dp, Ar.Line, KeyShape).repeatClickable(onClick),
+            .border(1.dp, Ar.Line, KeyShape).pressable(repeat, onClick),
         contentAlignment = Alignment.Center,
     ) { Text(label, fontSize = 13.sp, fontWeight = FontWeight.Medium) }
 }
 
 @Composable
-private fun IconKey(icon: ImageVector, onClick: () -> Unit) {
+private fun IconKey(icon: ImageVector, description: String, onClick: () -> Unit) {
     Box(
-        Modifier.height(42.dp).width(48.dp).clip(KeyShape).background(Ar.Card2).border(1.dp, Ar.Line, KeyShape).repeatClickable(onClick),
+        Modifier.height(42.dp).width(48.dp).clip(KeyShape).background(Ar.Card2).border(1.dp, Ar.Line, KeyShape).pressable(true, onClick),
         contentAlignment = Alignment.Center,
-    ) { Icon(icon, null, tint = Ar.Text) }
+    ) { Icon(icon, description, tint = Ar.Text) }
 }
 
 @Composable
-private fun RowScope.MediaKey(icon: Int, repeat: Boolean = false, onClick: () -> Unit) {
+private fun RowScope.MediaKey(icon: Int, description: String, repeat: Boolean = false, onClick: () -> Unit) {
     Box(
-        Modifier.weight(1f).height(46.dp).clip(KeyShape).background(Ar.Card2).border(1.dp, Ar.Line, KeyShape).then(if (repeat) Modifier.repeatClickable(onClick) else Modifier.clickable(onClick = onClick)),
+        Modifier.weight(1f).height(46.dp).clip(KeyShape).background(Ar.Card2).border(1.dp, Ar.Line, KeyShape).then(if (repeat) Modifier.pressable(true, onClick) else Modifier.clickable(onClick = onClick)),
         contentAlignment = Alignment.Center,
-    ) { Icon(painterResource(icon), null, tint = Ar.Text, modifier = Modifier.size(22.dp)) }
+    ) { Icon(painterResource(icon), description, tint = Ar.Text, modifier = Modifier.size(22.dp)) }
 }
 
 @Composable
@@ -334,18 +353,23 @@ private fun RowScope.BarButton(icon: Int?, label: String, active: Boolean, label
     }
 }
 
-/** Нажатие сразу при касании, при удержании — автоповтор (стрелки, Del, громкость). */
+/**
+ * Нажатие при отпускании пальца (так ряд клавиш можно листать, ничего не нажимая);
+ * repeat — при удержании автоповтор (стрелки, Del, громкость).
+ */
 @Composable
-private fun Modifier.repeatClickable(onClick: () -> Unit): Modifier {
+private fun Modifier.pressable(repeat: Boolean, onClick: () -> Unit): Modifier {
     val scope = rememberCoroutineScope()
     val current by rememberUpdatedState(onClick)
-    return this.pointerInput(Unit) {
+    return this.pointerInput(repeat) {
         awaitEachGesture {
             awaitFirstDown()
-            current()
-            val job = scope.launch { delay(420); while (isActive) { current(); delay(55) } }
-            waitForUpOrCancellation()
-            job.cancel()
+            var fired = false
+            val job = if (repeat) scope.launch { delay(420); fired = true; while (isActive) { current(); delay(55) } } else null
+            // null — палец ушёл в прокрутку ряда или жест отменён
+            val up = waitForUpOrCancellation()
+            job?.cancel()
+            if (up != null && !fired) current()
         }
     }
 }

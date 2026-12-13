@@ -36,7 +36,16 @@ public partial class MainWindow : Window
 
         _timer.Tick += (_, _) => UpdateDevices();
         TxtVersion.Text = "v" + (typeof(MainWindow).Assembly.GetName().Version?.ToString(3) ?? "1.0");
-        SourceInitialized += (_, _) => DarkTitleBar.Apply(this);
+        SourceInitialized += (_, _) =>
+        {
+            DarkTitleBar.Apply(this);
+            // на ноутбуке 1366×768 при 125 % окно 680 px не помещается — подгоняем под рабочую область
+            var wa = SystemParameters.WorkArea;
+            if (Height > wa.Height) Height = Math.Max(MinHeight, wa.Height);
+            if (Width > wa.Width) Width = Math.Max(MinWidth, wa.Width);
+            Top = wa.Top + Math.Max(0, (wa.Height - Height) / 2);
+            Left = wa.Left + Math.Max(0, (wa.Width - Width) / 2);
+        };
         Icon = System.Windows.Interop.Imaging.CreateBitmapSourceFromHIcon(AppIcon.CreateIcon(64).Handle, Int32Rect.Empty,
             System.Windows.Media.Imaging.BitmapSizeOptions.FromEmptyOptions());
     }
@@ -181,7 +190,7 @@ public partial class MainWindow : Window
             row.Children.Add(forget);
             var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             info.Children.Add(new TextBlock { Text = t.Name, FontWeight = FontWeights.SemiBold });
-            info.Children.Add(new TextBlock { Text = "последнее подключение: " + t.LastSeen.ToString("d MMMM, HH:mm"), Style = (Style)FindResource("Dim") });
+            info.Children.Add(new TextBlock { Text = "последнее подключение: " + t.LastSeen.ToString("d MMMM, HH:mm", new System.Globalization.CultureInfo("ru-RU")), Style = (Style)FindResource("Dim") });
             row.Children.Add(info);
             TrustedPanel.Children.Add(row);
         }
@@ -196,10 +205,26 @@ public partial class MainWindow : Window
             return;
         }
         if (p == _s.Port) return;
+        int oldPort = _s.Port;
+        bool wasRunning = _server.Running;
         _s.Port = p;
         _s.DiscoveryPort = p + 1;
+        if (wasRunning)
+        {
+            _server.Stop();
+            try { _server.Start(); }
+            catch (Exception ex)
+            {
+                // новый порт занят — возвращаем старый, чтобы программа не перестала запускаться
+                _s.Port = oldPort; _s.DiscoveryPort = oldPort + 1;
+                TbPort.Text = oldPort.ToString();
+                StartServer(false);
+                RefreshAll();
+                Dialog.Show(this, $"Порт {p} занят другой программой, оставлен {oldPort}.\n\n{ex.Message}", DialogKind.Warning);
+                return;
+            }
+        }
         _s.Save();
-        if (_server.Running) { _server.Stop(); StartServer(false); }
         RefreshAll();
         Dialog.Show(this, $"Порт изменён на {p}. В приложении на телефоне укажите тот же порт в настройках (или отсканируйте новый QR-код).");
     }
@@ -234,22 +259,27 @@ public partial class MainWindow : Window
     {
         var uris = NetUtil.LocalAddresses().Select(a => $"mousetether://{a}:{_s.Port}?k={_s.PairKey}").ToList();
         if (uris.Count == 0) { Dialog.Show(this, "Не найдено ни одного сетевого адреса. Подключите компьютер к Wi-Fi или кабелем к роутеру.", DialogKind.Warning); return; }
+        _s.OpenPairWindow(TimeSpan.FromMinutes(10));
         new QrWindow(uris) { Owner = IsVisible ? this : null }.ShowDialog();
     }
 
     void BtnFirewall_Click(object sender, RoutedEventArgs e) => FirewallDialog(true);
 
-    void FirewallDialog(bool manual)
+    async void FirewallDialog(bool manual)
     {
         _s.FirewallPrompted = true;
         _s.Save();
-        if (!manual && Firewall.RuleExists()) return;
+        // netsh и окно UAC — не в потоке интерфейса, иначе программа «не отвечает»
+        if (!manual && await Task.Run(Firewall.RuleExists)) return;
         if (!Dialog.Ask(this, "Разрешить MouseTether принимать подключения в брандмауэре Windows?\n\nПравило пропустит только устройства из вашей локальной сети (потребуются права администратора)."))
         {
             if (manual) Dialog.Show(this, Firewall.ManualInstructions(_s.Port, _s.DiscoveryPort));
             return;
         }
-        bool ok = Firewall.AddRule() || Firewall.RuleExists();
+        IsEnabled = false;
+        bool ok;
+        try { ok = await Task.Run(() => Firewall.AddRule() || Firewall.RuleExists()); }
+        finally { IsEnabled = true; }
         Dialog.Show(this, ok ? "Правило брандмауэра добавлено." : "Не удалось добавить правило автоматически.\n\n" + Firewall.ManualInstructions(_s.Port, _s.DiscoveryPort),
             ok ? DialogKind.Info : DialogKind.Warning);
     }

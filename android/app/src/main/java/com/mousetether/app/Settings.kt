@@ -52,6 +52,10 @@ class Settings(context: Context) {
         get() = sp.getString("lastServer", null)
         set(v) = sp.edit().putString("lastServer", v).apply()
 
+    var lastServerId: String?
+        get() = sp.getString("lastServerId", null)
+        set(v) = sp.edit().putString("lastServerId", v).apply()
+
     /** Токен доступа, выданный сервером (по id сервера). */
     fun token(serverId: String): String? = sp.getString("token:$serverId", null)
     fun setToken(serverId: String, token: String) = sp.edit().putString("token:$serverId", token).apply()

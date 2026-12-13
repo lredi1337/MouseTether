@@ -31,7 +31,8 @@ object Remote {
         data class Connecting(val server: ServerInfo, val attempt: Int = 0) : State
         data class Pending(val server: ServerInfo) : State
         data class Connected(val server: ServerInfo, val pcName: String, val udp: Boolean) : State
-        data class Failed(val server: ServerInfo, val message: String) : State
+        /** retryable = false: компьютер сам отказал/отключил — без автоповтора. */
+        data class Failed(val server: ServerInfo, val message: String, val retryable: Boolean = true) : State
     }
 
     private val _state = MutableStateFlow<State>(State.Idle)
@@ -52,6 +53,10 @@ object Remote {
     private var lastRx = 0L
     private var pinger: ScheduledFuture<*>? = null
     private var userClosed = false
+    private var attemptNow = 0
+    private val pingUdp = HashMap<Long, Long>() // ts пинга → сколько UDP было отправлено к тому моменту
+    private var udpZeroPongs = 0
+    private val queued = AtomicInteger(0)       // движений в очереди: если сеть встала, лишнее отбрасываем
     private val seq = AtomicInteger(0)
     private lateinit var settings: Settings
 
@@ -79,7 +84,7 @@ object Remote {
     /** Переподключиться к последнему серверу, если связь пропала (например, после возврата в приложение). */
     fun reconnectIfLost() {
         val st = _state.value
-        val server = when (st) { is State.Failed -> st.server; else -> null } ?: return
+        val server = when (st) { is State.Failed -> if (st.retryable) st.server else null; else -> null } ?: return
         if (::settings.isInitialized) connect(settings, server)
     }
 
@@ -90,11 +95,14 @@ object Remote {
 
     private fun motion(type: Byte, a: Float, b: Float) {
         if (!isConnected) return
+        if (queued.get() > 120) return
+        queued.incrementAndGet()
         io.execute {
+            queued.decrementAndGet()
             val p = Proto.packet(type, session, seq.incrementAndGet(), a, b)
             val u = udp
             if (!motionOverTcp && u != null) {
-                try { u.send(DatagramPacket(p, p.size)); udpSent++ } catch (_: Exception) { motionOverTcp = true }
+                try { u.send(DatagramPacket(p, p.size)); udpSent++ } catch (_: Exception) { switchToTcp() }
             } else sendFrameLocked(Proto.FRAME_PACKET, p)
         }
     }
@@ -118,6 +126,7 @@ object Remote {
 
     private fun open(server: ServerInfo, attempt: Int) {
         val my = ++gen
+        attemptNow = attempt
         _state.value = State.Connecting(server, attempt)
         _rtt.value = -1
         val s = Socket()
@@ -135,12 +144,15 @@ object Remote {
         lastRx = SystemClock.elapsedRealtime()
         motionOverTcp = server.host == "127.0.0.1" || server.host == "localhost"
         udpSent = 0
+        udpZeroPongs = 0
+        pingUdp.clear()
         val input = DataInputStream(BufferedInputStream(s.getInputStream(), 16384))
         Thread({ readLoop(my, server, input) }, "MouseTether-read").start()
 
-        val token = settings.token(server.id.ifEmpty { "addr:${server.key}" }) ?: settings.token("addr:${server.key}")
+        // токен отдаём только тому компьютеру, которому он выдан: по id, а по адресу — лишь если id неизвестен
+        val token = if (server.id.isNotEmpty()) settings.token(server.id) else settings.token("addr:${server.key}")
         val hello = JSONObject()
-            .put("t", "hello").put("proto", Proto.VERSION).put("app", "MouseTether-Android").put("ver", "1.0")
+            .put("t", "hello").put("proto", Proto.VERSION).put("app", "MouseTether-Android").put("ver", "1.1")
             .put("device", deviceName()).put("id", settings.deviceId)
         token?.let { hello.put("token", it) }
         server.pairKey?.let { hello.put("pair", it) }
@@ -149,7 +161,10 @@ object Remote {
         pinger = io.scheduleWithFixedDelay({
             if (gen != my) return@scheduleWithFixedDelay
             if (SystemClock.elapsedRealtime() - lastRx > 5000) { connectionLost(my, server, "нет ответа от компьютера"); return@scheduleWithFixedDelay }
-            sendJsonLocked(JSONObject().put("t", "ping").put("ts", SystemClock.elapsedRealtime()))
+            val ts = SystemClock.elapsedRealtime()
+            pingUdp[ts] = udpSent
+            if (pingUdp.size > 20) pingUdp.remove(pingUdp.keys.min())
+            sendJsonLocked(JSONObject().put("t", "ping").put("ts", ts))
         }, 1000, 1000, TimeUnit.MILLISECONDS)
     }
 
@@ -184,6 +199,7 @@ object Remote {
                     settings.setToken("addr:${server.key}", token)
                 }
                 settings.lastServerKey = server.key
+                if (serverId.isNotEmpty()) settings.lastServerId = serverId
                 settings.updateManual(server.key, m.optString("name", server.name), serverId)
                 if (!motionOverTcp) {
                     try {
@@ -194,11 +210,13 @@ object Remote {
                 _state.value = State.Connected(server.copy(name = pcName, id = serverId, pairKey = null), pcName, !motionOverTcp)
             }
             "pong" -> {
-                _rtt.value = (SystemClock.elapsedRealtime() - m.optLong("ts")).toInt().coerceAtLeast(0)
-                // UDP режется (брандмауэр, изоляция клиентов) — движение по TCP
-                if (!motionOverTcp && udpSent >= 15 && m.optLong("udp", -1) == 0L) {
-                    motionOverTcp = true
-                    (_state.value as? State.Connected)?.let { _state.value = it.copy(udp = false) }
+                val ts = m.optLong("ts")
+                _rtt.value = (SystemClock.elapsedRealtime() - ts).toInt().coerceAtLeast(0)
+                // UDP режется (брандмауэр, изоляция клиентов) — движение по TCP.
+                // Сравниваем с числом пакетов, отправленных ДО этого пинга, и ждём двух подтверждений подряд.
+                val sentBefore = pingUdp.remove(ts)
+                if (!motionOverTcp && sentBefore != null && sentBefore >= 15) {
+                    if (m.optLong("udp", -1) == 0L) { if (++udpZeroPongs >= 2) switchToTcp() } else udpZeroPongs = 0
                 }
             }
             "error" -> {
@@ -210,18 +228,27 @@ object Remote {
                 }
                 userClosed = true
                 closeLocked()
-                _state.value = State.Failed(server, msg)
+                _state.value = State.Failed(server, msg, retryable = false)
             }
         }
     }
 
     private fun connectionLost(my: Int, server: ServerInfo, reason: String) {
         if (gen != my) return
-        val wasConnected = _state.value is State.Connected
-        closeLocked()
+        val st = _state.value
+        val wasConnected = st is State.Connected
+        // переподключаемся к актуальным данным (имя и id из welcome)
+        val target = if (st is State.Connected) st.server else server.copy(pairKey = null)
+        closeLocked() // меняет gen, поэтому дальше передаём уже новый
         if (userClosed) return
-        if (wasConnected) open(server.copy(pairKey = null), 1)
-        else failOrRetry(my, server, 0, "Связь прервалась: $reason")
+        if (wasConnected) open(target, 1)
+        else failOrRetry(gen, server, attemptNow, "Связь прервалась: $reason")
+    }
+
+    private fun switchToTcp() {
+        if (motionOverTcp) return
+        motionOverTcp = true
+        (_state.value as? State.Connected)?.let { _state.value = it.copy(udp = false) }
     }
 
     /** Автоповтор: после обрыва — до 4 попыток с паузой. */

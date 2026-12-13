@@ -10,9 +10,11 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <AssemblyName>MouseTether</AssemblyName>
     <RootNamespace>MouseTether.Server</RootNamespace>
-    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- DPI задаём манифестом: это WPF, SetHighDpiMode из WinForms здесь не работает -->
+    <NoWarn>$(NoWarn);WFAC010</NoWarn>
     <ApplicationIcon>app.ico</ApplicationIcon>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <Product>MouseTether</Product>
     <Description>MouseTether — телефон как мышь и клавиатура для ПК</Description>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>

@@ -32,6 +32,7 @@ public sealed class ClientSession
     public long TcpPackets;
     public long Events;
     uint _lastSeq;
+    ulong _seqWindow; // какие из 64 предыдущих seq уже были — опоздавший пакет не теряется, повтор отбрасывается
     bool _haveSeq;
     readonly object _seqLock = new();
 
@@ -72,7 +73,14 @@ public sealed class ClientSession
                 {
                     JsonObject? o = null;
                     try { o = JsonNode.Parse(Encoding.UTF8.GetString(buf, 0, len)) as JsonObject; } catch { }
-                    if (o != null && !HandleJson(o)) { reason = "до свидания"; break; }
+                    bool keep = true;
+                    if (o != null)
+                    {
+                        try { keep = HandleJson(o); }
+                        catch (Exception ex) when (ex is InvalidOperationException or FormatException or ArgumentException)
+                        { /* поле не того типа — пропускаем сообщение */ }
+                    }
+                    if (!keep) { reason = "до свидания"; break; }
                 }
                 else if (head[0] == Proto.FramePacket && Proto.TryParse(buf.AsSpan(0, len), out var p))
                 {
@@ -92,11 +100,12 @@ public sealed class ClientSession
     /// <summary>Возвращает false, если клиент попрощался.</summary>
     bool HandleJson(JsonObject o)
     {
-        string t = (string?)o["t"] ?? "";
+        string t = Str(o, "t") ?? "";
         switch (t)
         {
             case "hello": OnHello(o); return true;
             case "ping":
+                if (!Ready && !Pending && DeviceId.Length == 0) return true; // до hello не отвечаем: пинги не держат слот
                 Send(new JsonObject { ["t"] = "pong", ["ts"] = o["ts"]?.DeepClone(), ["udp"] = Interlocked.Read(ref UdpPackets) });
                 return true;
             case "bye": return false;
@@ -107,19 +116,19 @@ public sealed class ClientSession
         switch (t)
         {
             case "btn":
-                var b = (string?)o["b"] switch { "right" => MouseButton.Right, "middle" => MouseButton.Middle, _ => MouseButton.Left };
-                Input.Button(b, (string?)o["a"] ?? "click");
+                var b = Str(o, "b") switch { "right" => MouseButton.Right, "middle" => MouseButton.Middle, _ => MouseButton.Left };
+                Input.Button(b, Str(o, "a") ?? "click");
                 break;
             case "text":
-                var s = (string?)o["s"];
+                var s = Str(o, "s");
                 if (!string.IsNullOrEmpty(s) && s.Length <= 4096) Input.Text(s);
                 break;
             case "key":
-                var mods = (o["m"] as JsonArray)?.Select(x => (string?)x ?? "").ToList();
-                if (!Input.KeyPress((string?)o["k"] ?? "", mods)) _server.LogMsg($"{DeviceName}: неизвестная клавиша «{o["k"]}»");
+                var mods = (o["m"] as JsonArray)?.Select(x => x is JsonValue v && v.TryGetValue<string>(out var m) ? m : "").ToList();
+                if (!Input.KeyPress(Str(o, "k") ?? "", mods)) _server.LogMsg($"{DeviceName}: неизвестная клавиша «{o["k"]}»");
                 break;
-            case "keydown": Input.KeyHold((string?)o["k"] ?? "", true); break;
-            case "keyup": Input.KeyHold((string?)o["k"] ?? "", false); break;
+            case "keydown": Input.KeyHold(Str(o, "k") ?? "", true); break;
+            case "keyup": Input.KeyHold(Str(o, "k") ?? "", false); break;
             case "releaseAll": Input.ReleaseAll(); break;
         }
         return true;
@@ -127,26 +136,34 @@ public sealed class ClientSession
 
     void OnHello(JsonObject o)
     {
-        if (Ready || Pending) return;
-        int proto = (int?)o["proto"] ?? 0;
-        DeviceName = Trim((string?)o["device"], 64) ?? Remote.Address.ToString();
-        DeviceId = Trim((string?)o["id"], 128) ?? "";
-        AppVersion = Trim((string?)o["ver"], 32) ?? "";
+        if (Ready || Pending || _helloSeen) return;
+        _helloSeen = true;
+        int proto = o["proto"] is JsonValue pv && pv.TryGetValue<int>(out var pi) ? pi : 0;
+        DeviceName = CleanName(Str(o, "device")) ?? Remote.Address.ToString();
+        DeviceId = Trim(Str(o, "id"), 128) ?? "";
+        AppVersion = Trim(Str(o, "ver"), 32) ?? "";
         if (proto != Proto.Version)
         {
             Send(new JsonObject { ["t"] = "error", ["code"] = "proto", ["msg"] = "Unsupported protocol version" });
-            Shutdown();
+            _ = CloseSoon();
             return;
         }
         if (DeviceId.Length == 0) DeviceId = "anon-" + Remote.Address;
-        string? token = (string?)o["token"];
-        string? pair = (string?)o["pair"];
+        string? token = Str(o, "token");
+        string? pair = Str(o, "pair");
         var s = _server.Settings;
 
         if (s.IsTrusted(DeviceId, token)) { s.Touch(DeviceId, DeviceName); Accept(token!, "известное устройство"); return; }
-        if (!string.IsNullOrEmpty(pair) && pair == s.PairKey) { Accept(s.Trust(DeviceId, DeviceName), "сопряжение по QR-коду"); return; }
+        if (s.IsPairKey(pair)) { Accept(s.Trust(DeviceId, DeviceName), "сопряжение по QR-коду"); return; }
         if (!s.RequireApproval) { Accept(s.Trust(DeviceId, DeviceName), "подтверждение отключено"); return; }
 
+        // защита от засыпания окнами «Разрешить»: одно окно на IP и пауза после отказа
+        if (!_server.TryBeginPending(this))
+        {
+            Send(new JsonObject { ["t"] = "error", ["code"] = "denied", ["msg"] = "Too many requests, try later" });
+            _ = CloseSoon();
+            return;
+        }
         Pending = true;
         Send(new JsonObject { ["t"] = "pending" });
         _server.LogMsg($"{DeviceName} ({Remote.Address}) просит доступ — ждём подтверждения на ПК");
@@ -156,14 +173,14 @@ public sealed class ClientSession
             bool ok = false;
             try { ok = await _server.Approve(this); } catch { }
             Pending = false;
+            _server.EndPending(this, ok);
             if (_closed.IsCancellationRequested) return;
             if (ok) Accept(s.Trust(DeviceId, DeviceName), "разрешено на ПК");
             else
             {
                 _server.LogMsg($"{DeviceName}: доступ запрещён");
                 Send(new JsonObject { ["t"] = "error", ["code"] = "denied", ["msg"] = "Access denied on the PC" });
-                await Task.Delay(150);
-                Shutdown();
+                await CloseSoon();
             }
         });
     }
@@ -187,9 +204,23 @@ public sealed class ClientSession
         if (!Ready) return;
         lock (_seqLock)
         {
-            if (_haveSeq && (int)(p.Seq - _lastSeq) <= 0) return; // повтор или сильно опоздавший
-            _lastSeq = p.Seq;
-            _haveSeq = true;
+            if (!_haveSeq) { _haveSeq = true; _lastSeq = p.Seq; _seqWindow = 1; }
+            else
+            {
+                int d = (int)(p.Seq - _lastSeq);
+                if (d > 0)
+                {
+                    _seqWindow = d >= 64 ? 1 : (_seqWindow << d) | 1;
+                    _lastSeq = p.Seq;
+                }
+                else
+                {
+                    if (d <= -64) return;               // слишком старый
+                    ulong bit = 1UL << -d;
+                    if ((_seqWindow & bit) != 0) return; // повтор
+                    _seqWindow |= bit;                   // опоздал, но не был — сдвиги складываются
+                }
+            }
         }
         LastInputTicks = Environment.TickCount64;
         if (p.Type == Proto.TypeMove) Input.Move(p.A, p.B);
@@ -202,7 +233,27 @@ public sealed class ClientSession
         LastUdpTicks = Environment.TickCount64;
     }
 
+    bool _helloSeen;
+    public bool HelloSeen => _helloSeen;
+
     static string? Trim(string? s, int max) => string.IsNullOrWhiteSpace(s) ? null : s.Length > max ? s[..max] : s;
+
+    static string? Str(JsonObject o, string key) => o[key] is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
+
+    /// <summary>Имя для окна подтверждения: без переводов строк и управляющих символов (в т. ч. bidi).</summary>
+    static string? CleanName(string? s)
+    {
+        if (s == null) return null;
+        var sb = new StringBuilder();
+        foreach (char c in s)
+        {
+            var cat = char.GetUnicodeCategory(c);
+            if (cat is System.Globalization.UnicodeCategory.Control or System.Globalization.UnicodeCategory.Format
+                or System.Globalization.UnicodeCategory.LineSeparator or System.Globalization.UnicodeCategory.ParagraphSeparator) continue;
+            sb.Append(c);
+        }
+        return Trim(sb.ToString().Trim(), 40);
+    }
 
     public void Send(JsonObject o)
     {
@@ -222,7 +273,20 @@ public sealed class ClientSession
     /// <summary>Отключить с ПК (кнопка «Отключить»).</summary>
     public void Kick()
     {
+        Ready = false; // ввод больше не принимаем
+        Input.ReleaseAll();
         Send(new JsonObject { ["t"] = "error", ["code"] = "kicked", ["msg"] = "Disconnected on the PC" });
+        _ = CloseSoon();
+    }
+
+    /// <summary>
+    /// Закрыть так, чтобы последний кадр (error) дошёл: сначала закрываем запись, потом ждём.
+    /// Иначе Close() при непрочитанных данных шлёт RST, и телефон видит просто обрыв.
+    /// </summary>
+    async Task CloseSoon()
+    {
+        try { _tcp.Client.Shutdown(SocketShutdown.Send); } catch { }
+        try { await Task.Delay(300); } catch { }
         Shutdown();
     }
 }

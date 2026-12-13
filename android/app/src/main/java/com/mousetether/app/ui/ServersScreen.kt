@@ -52,11 +52,15 @@ import com.mousetether.app.Settings
 import com.mousetether.app.net.Discovery
 import com.mousetether.app.net.Remote
 import com.mousetether.app.net.ServerInfo
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 
 /** Список компьютеров: найденные в сети и добавленные вручную. */
 @Composable
-fun ServersScreen(settings: Settings, autoConnect: Boolean, onAutoConnected: () -> Unit, onOpenSettings: () -> Unit) {
+fun ServersScreen(settings: Settings, autoConnect: Boolean, onConnectStarted: () -> Unit, onOpenSettings: () -> Unit) {
     val context = LocalContext.current
     val state by Remote.state.collectAsState()
     var found by remember { mutableStateOf<List<ServerInfo>>(emptyList()) }
@@ -64,17 +68,24 @@ fun ServersScreen(settings: Settings, autoConnect: Boolean, onAutoConnected: () 
     var showAdd by remember { mutableStateOf(false) }
     var scanned by remember { mutableStateOf(false) }
 
-    LaunchedEffect(Unit) {
-        while (true) {
-            val r = Discovery.scan(context, settings.discoveryPort)
-            found = r
-            scanned = true
-            if (autoConnect && Remote.state.value is Remote.State.Idle) {
-                val last = settings.lastServerKey
-                val target = r.firstOrNull { it.key == last } ?: r.singleOrNull()?.takeIf { last == null }
-                if (target != null) { onAutoConnected(); Remote.connect(settings, target) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val autoNow by rememberUpdatedState(autoConnect)
+    LaunchedEffect(lifecycle) {
+        // ищем только пока экран виден: в фоне не шлём широковещательные пакеты и не подключаемся
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                val r = Discovery.scan(context, settings.discoveryPort)
+                found = r
+                scanned = true
+                if (autoNow && Remote.state.value is Remote.State.Idle) {
+                    // только к компьютеру, к которому уже подключались (по id — переживает смену IP)
+                    val lastId = settings.lastServerId
+                    val last = settings.lastServerKey
+                    val target = r.firstOrNull { !lastId.isNullOrEmpty() && it.id == lastId } ?: r.firstOrNull { it.key == last }
+                    if (target != null) { onConnectStarted(); Remote.connect(settings, target) }
+                }
+                delay(1500)
             }
-            delay(1500)
         }
     }
 
@@ -108,7 +119,7 @@ fun ServersScreen(settings: Settings, autoConnect: Boolean, onAutoConnected: () 
         LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             items(all, key = { it.key }) { s ->
                 ServerRow(s, busy = (state as? Remote.State.Connecting)?.server?.key == s.key,
-                    onClick = { Remote.connect(settings, s) },
+                    onClick = { onConnectStarted(); Remote.connect(settings, s) },
                     onRemove = if (s.source == ServerInfo.Source.Manual) ({ settings.removeManual(s.key); manual = settings.manualServers }) else null)
             }
             if (all.isEmpty()) item {
@@ -141,6 +152,7 @@ fun ServersScreen(settings: Settings, autoConnect: Boolean, onAutoConnected: () 
         settings.addManual(s)
         manual = settings.manualServers
         showAdd = false
+        onConnectStarted()
         Remote.connect(settings, s)
     }
 }
@@ -212,13 +224,29 @@ private fun AddServerDialog(defaultPort: Int, onDismiss: () -> Unit, onAdd: (Str
             }
         },
         confirmButton = {
-            TextButton(enabled = host.isNotEmpty() && port.toIntOrNull() in 1..65535, onClick = {
-                // поддержка «ip:порт» в одном поле
-                val h = host.substringBefore(':')
-                val p = host.substringAfter(':', "").toIntOrNull() ?: port.toInt()
-                onAdd(h, p)
-            }) { Text("Подключиться") }
+            val parsed = parseHostPort(host, port.toIntOrNull())
+            TextButton(enabled = parsed != null, onClick = { parsed?.let { onAdd(it.first, it.second) } }) { Text("Подключиться") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Отмена") } },
     )
+}
+
+/** «192.168.1.5», «192.168.1.5:59120», «[fe80::1]:59120», «fe80::1», «http://…» → адрес и порт; null — ошибка. */
+internal fun parseHostPort(input: String, defaultPort: Int?): Pair<String, Int>? {
+    var t = input.trim().substringAfter("://").trimEnd('/')
+    if (t.isEmpty()) return null
+    var p: Int? = null
+    if (t.startsWith("[")) {               // [IPv6]:порт
+        val end = t.indexOf(']')
+        if (end < 0) return null
+        val rest = t.substring(end + 1)
+        if (rest.startsWith(":")) p = rest.substring(1).toIntOrNull() ?: return null
+        t = t.substring(1, end)
+    } else if (t.count { it == ':' } == 1) { // IPv4/имя:порт
+        p = t.substringAfter(':').toIntOrNull() ?: return null
+        t = t.substringBefore(':')
+    }
+    val port = p ?: defaultPort ?: return null
+    if (t.isEmpty() || port !in 1..65535 || t.any { it.isWhitespace() || it == '/' }) return null
+    return t to port
 }

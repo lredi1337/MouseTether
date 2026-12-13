@@ -27,6 +27,13 @@ Check(KeyMap.Resolve("Я", out _) == 0x5A, "Я → VK_Z");
 Check(KeyMap.Resolve("f5", out _) == 0x74 && KeyMap.Resolve("F12", out _) == 0x7B, "f5, F12");
 Check(KeyMap.Resolve("enter", out _) == 0x0D && KeyMap.Resolve("win", out _) == 0x5B && KeyMap.Resolve("volup", out _) == 0xAF, "enter, win, volup");
 Check(KeyMap.Resolve("nonsense", out _) == null, "неизвестное имя → null");
+{
+    bool sh;
+    Check(KeyMap.Resolve(".", out sh) == 0xBE && !sh && KeyMap.Resolve(",", out sh) == 0xBC && !sh, "«.» и «,» — свои клавиши (Ctrl+. не превращается в Ctrl+/)");
+    Check(KeyMap.Resolve("[", out sh) == 0xDB && !sh && KeyMap.Resolve("'", out _) == 0xDE && KeyMap.Resolve("`", out _) == 0xC0, "[ ' ` находятся при любой раскладке ПК");
+    Check(KeyMap.Resolve("?", out sh) == 0xBF && sh && KeyMap.Resolve("@", out sh) == 0x32 && sh, "? и @ — с Shift");
+    Check(KeyMap.Resolve("х", out _) == 0xDB && KeyMap.Resolve("Ж", out sh) == 0xBA && !sh && KeyMap.Resolve("ё", out _) == 0xC0, "х ж ё → [ ; `");
+}
 
 // ───────── 2. Контекст ввода ─────────
 Console.WriteLine("Контекст ввода:");
@@ -101,6 +108,13 @@ try
         udp.Send(Proto.MakePacket(Proto.TypeMove, session + 1, 99, 100, 100), Proto.PacketSize, new IPEndPoint(IPAddress.Loopback, port)); // чужая сессия
         await Task.Delay(150);
         Check(sink.Joined == "move 2 1|move 2 1|move 2 1|move 2 1|move 2 1", "UDP: 5 сдвигов, повтор и чужая сессия отброшены: " + sink.Joined);
+        sink.Clear();
+        udp.Send(Proto.MakePacket(Proto.TypeMove, session, 20, 10, 0), Proto.PacketSize, new IPEndPoint(IPAddress.Loopback, port));
+        await Task.Delay(50);
+        udp.Send(Proto.MakePacket(Proto.TypeMove, session, 17, 0, 10), Proto.PacketSize, new IPEndPoint(IPAddress.Loopback, port)); // опоздал
+        udp.Send(Proto.MakePacket(Proto.TypeMove, session, 17, 0, 10), Proto.PacketSize, new IPEndPoint(IPAddress.Loopback, port)); // повтор опоздавшего
+        await Task.Delay(150);
+        Check(sink.Joined == "move 10 0|move 0 10", "опоздавший пакет не теряется, его повтор — отброшен: " + sink.Joined);
 
         c.SendJson(new JsonObject { ["t"] = "ping", ["ts"] = 42 });
         var pong = await c.Read();
@@ -128,6 +142,11 @@ try
         c.SendJson(new JsonObject { ["t"] = "hello", ["proto"] = 1, ["device"] = "Test Phone", ["id"] = "dev-1", ["token"] = token });
         var m = await c.Read();
         Check((string?)m["t"] == "welcome" && (string?)m["token"] == token && asked == 1, "известное устройство пускается сразу");
+        c.SendJson(new JsonObject { ["t"] = "text", ["s"] = 123 });    // поле не того типа
+        c.SendJson(new JsonObject { ["t"] = "key", ["k"] = new JsonArray() });
+        c.SendJson(new JsonObject { ["t"] = "ping", ["ts"] = 7 });
+        var pg = await c.Read();
+        Check((string?)pg["t"] == "pong", "сообщение с полем не того типа не рвёт соединение");
         c.SendJson(new JsonObject { ["t"] = "bye" });
     }
 
@@ -140,8 +159,27 @@ try
         var m2 = await c.Read();
         Check((string?)m1["t"] == "pending" && (string?)m2["t"] == "error" && (string?)m2["code"] == "denied", "поддельный токен → запрос → отказ");
     }
+    int askedBefore = asked;
+    using (var c = await Client.Connect(port))
+    {
+        c.SendJson(new JsonObject { ["t"] = "hello", ["proto"] = 1, ["device"] = "Stranger", ["id"] = "dev-x" });
+        var m = await c.Read();
+        Check((string?)m["t"] == "error" && asked == askedBefore, "после отказа тот же IP 30 с не может снова вызвать окно «Разрешить»");
+    }
+    {
+        var t1 = settings.Trust("dev-z", "Z");
+        var t2 = settings.Trust("dev-z", "Z");
+        Check(t1 != t2 && !settings.IsTrusted("dev-z", t1) && settings.IsTrusted("dev-z", t2), "каждое разрешение выдаёт новый токен, старый не действует");
+    }
 
-    // ключ из QR-кода
+    // ключ из QR-кода: пока QR не показан — не действует
+    using (var c = await Client.Connect(port))
+    {
+        c.SendJson(new JsonObject { ["t"] = "hello", ["proto"] = 1, ["device"] = "QR Phone", ["id"] = "dev-qr0", ["pair"] = settings.PairKey });
+        var m = await c.Read();
+        Check((string?)m["t"] != "welcome", "ключ из QR-кода не действует, если QR не открывали");
+    }
+    settings.OpenPairWindow(TimeSpan.FromMinutes(1));
     using (var c = await Client.Connect(port))
     {
         c.SendJson(new JsonObject { ["t"] = "hello", ["proto"] = 1, ["device"] = "QR Phone", ["id"] = "dev-qr", ["pair"] = settings.PairKey });
@@ -163,7 +201,14 @@ try
         await Task.Delay(200);
         Check(server.Sessions.Length == 1, "молчащий клиент подключён…");
         await Task.Delay(7500);
-        Check(server.Sessions.Length == 0, "…и отключён через 6 с без кадров");
+        Check(server.Sessions.Length == 0, "…и отключён через 5–6 с");
+    }
+
+    // соединение, которое только пингует и не представляется, место не держит
+    using (var c = await Client.Connect(port))
+    {
+        for (int i = 0; i < 7; i++) { c.SendJson(new JsonObject { ["t"] = "ping", ["ts"] = i }); await Task.Delay(1000); }
+        Check(server.Sessions.Length == 0, "пинги без hello не держат соединение");
     }
 }
 catch (Exception ex)

@@ -96,6 +96,7 @@ public sealed class PairWindow : Window
     readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(1) };
     int _left = 60;
     readonly TextBlock _deny;
+    static int _open; // сколько окон уже на экране — новые ставим выше, а не поверх
 
     public Task<bool> Result => _tcs.Task;
 
@@ -135,12 +136,17 @@ public sealed class PairWindow : Window
         });
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
         _deny = new TextBlock();
-        var deny = new Button { Content = _deny, Style = (Style)FindResource("Btn"), MinWidth = 120, IsCancel = true };
-        var allow = new Button { Content = "Разрешить", Style = (Style)FindResource("BtnPrimary"), MinWidth = 120, Margin = new Thickness(8, 0, 0, 0) };
+        // «Разрешить» слева, «Запретить» — у края (там, куда случайно попадает курсор у часов)
+        var allow = new Button { Content = "Разрешить", Style = (Style)FindResource("BtnPrimary"), MinWidth = 120, IsEnabled = false };
+        var deny = new Button { Content = _deny, Style = (Style)FindResource("Btn"), MinWidth = 120, IsCancel = true, Margin = new Thickness(8, 0, 0, 0) };
         deny.Click += (_, _) => Finish(false);
         allow.Click += (_, _) => Finish(true);
-        buttons.Children.Add(deny);
         buttons.Children.Add(allow);
+        buttons.Children.Add(deny);
+        // кнопка оживает через секунду: случайный клик в момент появления окна не пускает чужой телефон
+        var arm = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.2) };
+        arm.Tick += (_, _) => { arm.Stop(); allow.IsEnabled = true; };
+        arm.Start();
         root.Children.Add(buttons);
         Content = root;
 
@@ -148,13 +154,15 @@ public sealed class PairWindow : Window
         _timer.Tick += (_, _) => { if (--_left <= 0) Finish(false); else UpdateDeny(); };
         _timer.Start();
         closed.Register(() => Dispatcher.BeginInvoke(() => Finish(false)));
+        int slot = _open++;
+        Left = -10000; // до расчёта размера — за экраном, чтобы окно не мигнуло в углу
         Loaded += (_, _) =>
         {
             var wa = SystemParameters.WorkArea;
             Left = wa.Right - ActualWidth - 16;
-            Top = wa.Bottom - ActualHeight - 16;
+            Top = Math.Max(wa.Top, wa.Bottom - (ActualHeight + 12) * (slot + 1) - 4);
         };
-        Closed += (_, _) => Finish(false);
+        Closed += (_, _) => { _open--; Finish(false); };
     }
 
     void UpdateDeny() => _deny.Text = $"Запретить ({_left})";

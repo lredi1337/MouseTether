@@ -39,7 +39,8 @@ interface PadActions {
 
 private enum class Mode { Idle, Drag }
 
-private const val TAP_MS = 280L
+private const val TAP_MS = 350L        // одним пальцем (дольше 380 мс — уже перетаскивание)
+private const val MULTI_TAP_MS = 450L  // двумя-тремя: пальцы касаются и отрываются не одновременно
 private const val LONG_PRESS_MS = 380L
 
 /**
@@ -51,17 +52,21 @@ private const val LONG_PRESS_MS = 380L
 fun Modifier.touchpad(scope: CoroutineScope, config: () -> PadConfig, actions: PadActions): Modifier = pointerInput(Unit) {
     val dp = density
     val tapSlop = 10f * dp
+    val holdSlop = 4f * dp // для «удержать и тащить» палец должен стоять почти неподвижно
     var fling: Job? = null
 
     awaitEachGesture {
         val first = awaitFirstDown(requireUnconsumed = false)
+        // касание, остановившее прокрутку по инерции, — не клик
+        val stoppedFling = fling?.isActive == true
         fling?.cancel()
         val cfg = config()
         val start = first.uptimeMillis
         var lastTime = start
         var maxPointers = 1
-        var travel = 0f
+        var disp = Offset.Zero // смещение от точки касания
         var moved = false
+        var holdBroken = false
         var mode = Mode.Idle
         var speed = 0f // dp/мс, сглаженная
 
@@ -79,8 +84,9 @@ fun Modifier.touchpad(scope: CoroutineScope, config: () -> PadConfig, actions: P
 
         first.consume()
 
+        try {
         while (true) {
-            val waitLong = mode == Mode.Idle && maxPointers == 1 && !moved
+            val waitLong = mode == Mode.Idle && maxPointers == 1 && !moved && !holdBroken
             val ev = if (waitLong) {
                 val left = LONG_PRESS_MS - (lastTime - start)
                 withTimeoutOrNull(max(left, 1L)) { awaitPointerEvent() }
@@ -95,26 +101,31 @@ fun Modifier.touchpad(scope: CoroutineScope, config: () -> PadConfig, actions: P
             }
 
             val now = ev.changes.maxOf { it.uptimeMillis }
-            val dt = (now - lastTime).coerceAtLeast(1L).toFloat()
+            val dt = (now - lastTime).coerceAtLeast(4L).toFloat() // два события в одну мс не дают всплеска скорости
             lastTime = now
             val pressed = ev.changes.count { it.pressed }
             maxPointers = max(maxPointers, pressed)
 
-            // средний сдвиг пальцев, которые были на экране и до, и после события
+            // средний сдвиг пальцев, которые были на экране и до, и после события;
+            // при перетаскивании — сдвиг пальца, который движется сильнее (второй обычно держит)
             var sx = 0f; var sy = 0f; var n = 0
+            var bx = 0f; var by = 0f
             for (c in ev.changes) {
                 if (c.pressed && c.previousPressed) {
-                    sx += c.position.x - c.previousPosition.x
-                    sy += c.position.y - c.previousPosition.y
-                    n++
+                    val cx = c.position.x - c.previousPosition.x
+                    val cy = c.position.y - c.previousPosition.y
+                    sx += cx; sy += cy; n++
+                    if (cx * cx + cy * cy > bx * bx + by * by) { bx = cx; by = cy }
                 }
                 c.consume()
             }
             if (pressed == 0) break
             if (n == 0) continue
-            val dx = sx / n; val dy = sy / n
-            travel += sqrt(dx * dx + dy * dy)
-            if (!moved && travel > tapSlop) moved = true
+            val dx = if (mode == Mode.Drag) bx else sx / n
+            val dy = if (mode == Mode.Drag) by else sy / n
+            disp += Offset(sx / n, sy / n)
+            if (disp.getDistance() > holdSlop) holdBroken = true
+            if (!moved && disp.getDistance() > tapSlop) moved = true
             if (!moved && mode != Mode.Drag) continue
 
             when {
@@ -135,6 +146,7 @@ fun Modifier.touchpad(scope: CoroutineScope, config: () -> PadConfig, actions: P
                             scrollAxis = when { ay > ax * 1.8f -> 1; ax > ay * 1.8f -> 2; else -> 3 }
                         }
                     }
+                    if (scrollAxis == 0) continue // пока направление не ясно — не прокручиваем вбок
                     if (scrollAxis == 1) h = 0f
                     if (scrollAxis == 2) v = 0f
                     actions.scroll(v, h)
@@ -149,10 +161,12 @@ fun Modifier.touchpad(scope: CoroutineScope, config: () -> PadConfig, actions: P
                         // каждые ~70 dp — следующее окно
                         while (abs(swipe.x) > (if (altHeld) 70f else 45f)) {
                             val right = swipe.x > 0
+                            val firstStep = !altHeld
                             if (!altHeld) { actions.keyDown("alt"); altHeld = true }
                             actions.key("tab", if (right) emptyList() else listOf("shift"))
                             actions.feedback(false)
-                            swipe = Offset(swipe.x - (if (right) 70f else -70f), 0f)
+                            // после шага — в ноль: обратно и дальше одинаково по 70 dp
+                            swipe = if (firstStep) Offset.Zero else Offset(swipe.x - (if (right) 70f else -70f), 0f)
                         }
                     } else if (swipeAxis == 1) {
                         if (swipe.y < 0) actions.key("tab", listOf("win")) else actions.key("d", listOf("win"))
@@ -163,16 +177,19 @@ fun Modifier.touchpad(scope: CoroutineScope, config: () -> PadConfig, actions: P
             }
         }
 
+        } finally {
+            // жест прерван (экран сменился, система перехватила касание) — ничего не оставляем зажатым
+            if (mode == Mode.Drag) { actions.buttonUp(); mode = Mode.Idle; moved = true }
+            if (altHeld) { actions.keyUp("alt"); altHeld = false }
+        }
+
         // все пальцы сняты
         val duration = lastTime - start
-        when {
-            mode == Mode.Drag -> { actions.buttonUp(); actions.feedback(false) }
-            !moved && cfg.tapToClick && duration < TAP_MS -> {
-                actions.click(when (maxPointers) { 1 -> "left"; 2 -> "right"; else -> "middle" })
-                actions.feedback(false)
-            }
+        val tapLimit = if (maxPointers == 1) TAP_MS else MULTI_TAP_MS
+        if (!moved && !stoppedFling && cfg.tapToClick && duration < tapLimit && mode == Mode.Idle) {
+            actions.click(when (maxPointers) { 1 -> "left"; 2 -> "right"; else -> "middle" })
+            actions.feedback(false)
         }
-        if (altHeld) actions.keyUp("alt")
 
         // инерция прокрутки
         if (maxPointers == 2 && moved && lastTime - lastScrollTime < 60 && (abs(velV) > 0.25f || abs(velH) > 0.25f)) {

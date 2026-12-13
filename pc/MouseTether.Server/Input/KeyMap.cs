@@ -21,9 +21,24 @@ public static class KeyMap
     public static bool IsExtended(ushort vk) => vk is 0x21 or 0x22 or 0x23 or 0x24 or 0x25 or 0x26 or 0x27 or 0x28
         or 0x2D or 0x2E or 0x5B or 0x5C or 0x5D or 0x2C or (>= 0xA6 and <= 0xB7) or 0x6F or 0x90;
 
-    // ЙЦУКЕН → QWERTY: та же физическая клавиша (для Ctrl+С = Ctrl+C и т. п.)
-    const string Ru = "йцукенгшщзхъфывапролджэячсмитьбю.ёЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭЯЧСМИТЬБЮ,Ё";
-    const string En = "qwertyuiop[]asdfghjkl;'zxcvbnm,./`QWERTYUIOP{}ASDFGHJKL:\"ZXCVBNM<>?~";
+    // ЙЦУКЕН → QWERTY: та же физическая клавиша (для Ctrl+С = Ctrl+C и т. п.). Только буквы:
+    // «.» и «,» с английской клавиатуры должны остаться собой.
+    const string Ru = "йцукенгшщзхъфывапролджэячсмитьбюё";
+    const string En = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`";
+
+    // Знаки препинания — по физическим клавишам US-раскладки, а не по раскладке потока сервера
+    // (с русской раскладкой VkKeyScan не находит «[», «'», «`» и путает «/»).
+    static readonly Dictionary<char, (ushort vk, bool shift)> Punct = new()
+    {
+        ['`'] = (0xC0, false), ['~'] = (0xC0, true), ['-'] = (0xBD, false), ['_'] = (0xBD, true),
+        ['='] = (0xBB, false), ['+'] = (0xBB, true), ['['] = (0xDB, false), ['{'] = (0xDB, true),
+        [']'] = (0xDD, false), ['}'] = (0xDD, true), ['\\'] = (0xDC, false), ['|'] = (0xDC, true),
+        [';'] = (0xBA, false), [':'] = (0xBA, true), ['\''] = (0xDE, false), ['"'] = (0xDE, true),
+        [','] = (0xBC, false), ['<'] = (0xBC, true), ['.'] = (0xBE, false), ['>'] = (0xBE, true),
+        ['/'] = (0xBF, false), ['?'] = (0xBF, true),
+        ['!'] = (0x31, true), ['@'] = (0x32, true), ['#'] = (0x33, true), ['$'] = (0x34, true), ['%'] = (0x35, true),
+        ['^'] = (0x36, true), ['&'] = (0x37, true), ['*'] = (0x38, true), ['('] = (0x39, true), [')'] = (0x30, true),
+    };
 
     /// <summary>VK для имени клавиши; null — неизвестная клавиша. shift — символ набирается с Shift (например «?»).</summary>
     public static ushort? Resolve(string name, out bool shift)
@@ -36,15 +51,16 @@ public static class KeyMap
         if (name.Length != 1) return null;
 
         char c = name[0];
-        int ru = Ru.IndexOf(c);
+        int ru = Ru.IndexOf(char.ToLowerInvariant(c));
         if (ru >= 0) c = En[ru];
         if (c is >= 'a' and <= 'z') return (ushort)char.ToUpperInvariant(c);
         if (c is >= 'A' and <= 'Z') return c;
         if (c is >= '0' and <= '9') return c;
         if (c == ' ') return VK_SPACE;
-        // знаки препинания — по текущей раскладке (US: OEM-клавиши)
+        if (Punct.TryGetValue(c, out var pk)) { shift = pk.shift; return pk.vk; }
+        // прочие символы — по раскладке (без AltGr-сочетаний)
         short r = VkKeyScanW(c);
-        if (r == -1) return null;
+        if (r == -1 || (r & 0x600) != 0) return null;
         shift = (r & 0x100) != 0;
         return (ushort)(r & 0xFF);
     }

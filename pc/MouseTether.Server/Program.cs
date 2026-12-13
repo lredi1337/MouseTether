@@ -9,7 +9,6 @@ static class Program
     static int Main(string[] args)
     {
         using var mutex = new Mutex(true, @"Local\MouseTether.Server.SingleInstance", out bool first);
-        var settings = AppSettings.Load();
 
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         app.Resources.MergedDictionaries.Add(new ResourceDictionary
@@ -25,6 +24,8 @@ static class Program
             return 1;
         }
 
+        // настройки читаем только в единственном экземпляре: второй мог бы затереть файл
+        var settings = AppSettings.Load();
         bool hidden = args.Any(a => a.Equals("--minimized", StringComparison.OrdinalIgnoreCase));
         MainWindow window;
         try { window = new MainWindow(settings, hidden); }

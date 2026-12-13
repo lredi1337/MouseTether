@@ -33,6 +33,14 @@ public sealed class AppSettings
 
     [System.Text.Json.Serialization.JsonIgnore] public bool NoSave { get; set; }
 
+    /// <summary>
+    /// Ключ из QR-кода принимается только 10 минут после показа кода: сфотографированный
+    /// или подсмотренный QR потом не открывает доступ.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore] public long PairKeyValidUntil { get; set; }
+    public void OpenPairWindow(TimeSpan forHow) => PairKeyValidUntil = Environment.TickCount64 + (long)forHow.TotalMilliseconds;
+
+    [System.Text.Json.Serialization.JsonIgnore]
     public string EffectiveName => string.IsNullOrWhiteSpace(ServerName) ? Environment.MachineName : ServerName!;
 
     static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
@@ -45,15 +53,25 @@ public sealed class AppSettings
 
     public static AppSettings Load()
     {
-        try
+        if (File.Exists(FilePath))
         {
-            if (File.Exists(FilePath))
+            string? text = null;
+            for (int i = 0; i < 5 && text == null; i++)
             {
-                var s = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(FilePath), JsonOpts);
+                try { text = File.ReadAllText(FilePath); }
+                catch (IOException) { Thread.Sleep(100); } // файл занят (антивирус, запись) — подождать
+                catch { break; }
+            }
+            if (text == null) return new AppSettings { NoSave = true }; // не читается — и не затираем
+            try
+            {
+                var s = JsonSerializer.Deserialize<AppSettings>(text, JsonOpts);
                 if (s != null) { s.Sanitize(); return s; }
             }
+            catch { }
+            // повреждён: сохраняем копию, чтобы доверенные телефоны можно было восстановить
+            try { File.Copy(FilePath, FilePath + ".bad", true); } catch { }
         }
-        catch { }
         var d = new AppSettings();
         d.Save();
         return d;
@@ -68,7 +86,11 @@ public sealed class AppSettings
             {
                 Directory.CreateDirectory(Dir);
                 var tmp = FilePath + ".tmp";
-                File.WriteAllText(tmp, JsonSerializer.Serialize(this, JsonOpts));
+                using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    JsonSerializer.Serialize(fs, this, JsonOpts);
+                    fs.Flush(true); // до переименования данные должны быть на диске
+                }
                 File.Move(tmp, FilePath, true);
             }
             catch { }
@@ -87,6 +109,14 @@ public sealed class AppSettings
 
     // ── доверенные устройства (вызываются из сетевых потоков) ──
 
+    public bool IsPairKey(string? key)
+    {
+        if (string.IsNullOrEmpty(key) || Environment.TickCount64 > PairKeyValidUntil) return false;
+        string pk;
+        lock (_lock) pk = PairKey;
+        return CryptographicOperations.FixedTimeEquals(System.Text.Encoding.UTF8.GetBytes(pk), System.Text.Encoding.UTF8.GetBytes(key));
+    }
+
     public bool IsTrusted(string id, string? token)
     {
         if (string.IsNullOrEmpty(token)) return false;
@@ -98,14 +128,18 @@ public sealed class AppSettings
         }
     }
 
-    /// <summary>Добавляет устройство (или обновляет имя) и возвращает его токен.</summary>
+    /// <summary>
+    /// Добавляет устройство и выдаёт ему новый токен. Старый токен этого id перестаёт действовать:
+    /// иначе тот, кто подделал id чужого телефона и получил разрешение, узнал бы его токен.
+    /// </summary>
     public string Trust(string id, string name)
     {
         string token;
         lock (_lock)
         {
             var t = Trusted.Find(x => x.Id == id);
-            if (t == null) { t = new TrustedDevice { Id = id, Token = NewSecret(16) }; Trusted.Add(t); }
+            if (t == null) { t = new TrustedDevice { Id = id }; Trusted.Add(t); }
+            t.Token = NewSecret(16);
             t.Name = name;
             t.LastSeen = DateTime.Now;
             token = t.Token;
