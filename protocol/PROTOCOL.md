@@ -38,7 +38,7 @@ TCP-кадры и UDP-пакеты защищены AES-256-GCM, ключи — 
 
 ```jsonc
 // 1. клиент → сервер (открыто). commit = SHA-256(epkC ‖ nc): свой ключ телефон раскроет только после ключа сервера
-{"t":"hello","proto":2,"app":"MouseTether-Android","ver":"1.1","device":"Pixel 7","id":"<uuid телефона>","commit":"<32 байта>"}
+{"t":"hello","proto":2,"app":"MouseTether-Android","ver":"2.0","device":"Pixel 7","id":"<uuid телефона>","commit":"<32 байта>"}
 // 2. сервер → клиент (открыто). pair — открыто ли сейчас окно сопряжения по QR-коду
 {"t":"challenge","proto":2,"id":"<id сервера>","ns":"<32 байта>","epk":"<65 байт>","pair":false}
 // 3. клиент → сервер (открыто)

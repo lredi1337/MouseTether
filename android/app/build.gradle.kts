@@ -15,8 +15,8 @@ android {
         applicationId = "com.mousetether.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 3
+        versionName = "2.0"
     }
 
     // Ключ релиза вне репозитория: файл из MOUSETETHER_SIGNING или ~/.mousetether-signing/keystore.properties

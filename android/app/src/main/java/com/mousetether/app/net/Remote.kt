@@ -172,7 +172,7 @@ object Remote {
         val nonce = Handshake.random(Handshake.NONCE_LEN)
         ecdh = key; nc = nonce
         val hello = JSONObject()
-            .put("t", "hello").put("proto", Proto.VERSION).put("app", "MouseTether-Android").put("ver", "1.1")
+            .put("t", "hello").put("proto", Proto.VERSION).put("app", "MouseTether-Android").put("ver", "2.0")
             .put("device", deviceName()).put("id", settings.deviceId)
             .put("commit", Proto.b64(Handshake.commit(key.public, nonce)))
             .toString().toByteArray(Charsets.UTF_8)
