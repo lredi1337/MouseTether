@@ -16,8 +16,8 @@ android {
         minSdk = 26
         targetSdk = 36
         testInstrumentationRunner = "com.mousetether.app.UsbTest"
-        versionCode = 3
-        versionName = "2.0"
+        versionCode = 4
+        versionName = "2.1"
     }
 
     // Ключ релиза вне репозитория: файл из MOUSETETHER_SIGNING или ~/.mousetether-signing/keystore.properties
