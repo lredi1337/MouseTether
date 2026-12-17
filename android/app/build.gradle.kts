@@ -15,6 +15,7 @@ android {
         applicationId = "com.mousetether.app"
         minSdk = 26
         targetSdk = 36
+        testInstrumentationRunner = "com.mousetether.app.UsbTest"
         versionCode = 3
         versionName = "2.0"
     }
@@ -35,6 +36,7 @@ android {
     } else null
 
     buildTypes {
+        debug { applicationIdSuffix = ".debug" }
         release {
             isMinifyEnabled = false
             signingConfig = releaseSigning
@@ -66,6 +68,11 @@ kotlin {
 }
 
 dependencies {
+    if (project.hasProperty("offlineJUnit")) {
+        testImplementation(fileTree(gradle.gradleHomeDir!!.resolve("lib")) {
+            include("junit-4*.jar", "hamcrest-core-*.jar")
+        })
+    } else testImplementation("junit:junit:4.13.2")
     val composeBom = platform("androidx.compose:compose-bom:2025.06.00")
     implementation(composeBom)
     implementation("androidx.compose.ui:ui")

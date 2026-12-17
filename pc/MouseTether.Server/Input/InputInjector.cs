@@ -21,12 +21,34 @@ public interface IInputSink
 public sealed class InputContext
 {
     static readonly object Gate = new();
+    // All sessions targeting the same desktop share physical key state under Gate.
+    sealed class Owners
+    {
+        public readonly Dictionary<ushort, int> Keys = new();
+        public readonly Dictionary<MouseButton, int> Buttons = new();
+    }
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<IInputSink, Owners> Shared = new();
+    readonly Owners _owners;
     readonly IInputSink _sink;
     double _fx, _fy, _fv, _fh;
     readonly HashSet<ushort> _heldKeys = new();
     readonly HashSet<MouseButton> _heldButtons = new();
 
-    public InputContext(IInputSink sink) => _sink = sink;
+    public InputContext(IInputSink sink)
+    {
+        _sink = sink;
+        _owners = Shared.GetValue(sink, _ => new Owners());
+    }
+
+    static bool First<T>(Dictionary<T, int> counts, T key) where T : notnull
+        => (counts[key] = counts.GetValueOrDefault(key) + 1) == 1;
+
+    static bool Last<T>(Dictionary<T, int> counts, T key) where T : notnull
+    {
+        if (--counts[key] > 0) return false;
+        counts.Remove(key);
+        return true;
+    }
 
     public void Move(float dx, float dy)
     {
@@ -63,13 +85,14 @@ public sealed class InputContext
             switch (action)
             {
                 case "down":
-                    if (_heldButtons.Add(b)) _sink.Button(b, true);
+                    if (_heldButtons.Add(b) && First(_owners.Buttons, b)) _sink.Button(b, true);
                     break;
                 case "up":
-                    if (_heldButtons.Remove(b)) _sink.Button(b, false);
+                    if (_heldButtons.Remove(b) && Last(_owners.Buttons, b)) _sink.Button(b, false);
                     break;
                 default: // click
-                    if (_heldButtons.Remove(b)) _sink.Button(b, false);
+                    if (_heldButtons.Remove(b) && Last(_owners.Buttons, b)) _sink.Button(b, false);
+                    if (_owners.Buttons.ContainsKey(b)) break;
                     _sink.Button(b, true);
                     _sink.Button(b, false);
                     break;
@@ -97,7 +120,11 @@ public sealed class InputContext
         }
     }
 
-    void Tap(ushort vk) { _sink.Key(vk, true); _sink.Key(vk, false); }
+    void Tap(ushort vk)
+    {
+        _sink.Key(vk, true);
+        if (!_owners.Keys.ContainsKey(vk)) _sink.Key(vk, false);
+    }
 
     /// <summary>Нажать и отпустить клавишу с модификаторами. Возвращает false, если клавиша неизвестна.</summary>
     public bool KeyPress(string name, IEnumerable<string>? mods)
@@ -115,7 +142,7 @@ public sealed class InputContext
             if (needShift && !pressed.Contains(KeyMap.VK_SHIFT)) pressed.Add(KeyMap.VK_SHIFT);
             var toRelease = new List<ushort>();
             foreach (var m in pressed)
-                if (!_heldKeys.Contains(m)) { _sink.Key(m, true); toRelease.Add(m); }
+                if (!_owners.Keys.ContainsKey(m)) { _sink.Key(m, true); toRelease.Add(m); }
             Tap(vk.Value);
             for (int i = toRelease.Count - 1; i >= 0; i--) _sink.Key(toRelease[i], false);
         }
@@ -128,8 +155,8 @@ public sealed class InputContext
         if (vk == null) return false;
         lock (Gate)
         {
-            if (down) { if (_heldKeys.Add(vk.Value)) _sink.Key(vk.Value, true); }
-            else if (_heldKeys.Remove(vk.Value)) _sink.Key(vk.Value, false);
+            if (down) { if (_heldKeys.Add(vk.Value) && First(_owners.Keys, vk.Value)) _sink.Key(vk.Value, true); }
+            else if (_heldKeys.Remove(vk.Value) && Last(_owners.Keys, vk.Value)) _sink.Key(vk.Value, false);
         }
         return true;
     }
@@ -139,9 +166,9 @@ public sealed class InputContext
     {
         lock (Gate)
         {
-            foreach (var b in _heldButtons) _sink.Button(b, false);
+            foreach (var b in _heldButtons) if (Last(_owners.Buttons, b)) _sink.Button(b, false);
             _heldButtons.Clear();
-            foreach (var k in _heldKeys) _sink.Key(k, false);
+            foreach (var k in _heldKeys) if (Last(_owners.Keys, k)) _sink.Key(k, false);
             _heldKeys.Clear();
             _fx = _fy = _fv = _fh = 0;
         }
@@ -151,6 +178,8 @@ public sealed class InputContext
 /// <summary>Ввод в Windows через SendInput.</summary>
 public sealed class WinInput : IInputSink
 {
+    static long _failed;
+    public static long FailedEvents => Interlocked.Read(ref _failed);
     public static readonly WinInput Instance = new();
 
     public void Move(int dx, int dy)
@@ -218,13 +247,13 @@ public sealed class WinInput : IInputSink
     static void Send(MOUSEINPUT mi)
     {
         var inp = new INPUT { type = INPUT_MOUSE, u = new InputUnion { mi = mi } };
-        SendInput(1, ref inp, Marshal.SizeOf<INPUT>());
+        if (SendInput(1, ref inp, Marshal.SizeOf<INPUT>()) != 1) Interlocked.Increment(ref _failed);
     }
 
     static void SendKey(KEYBDINPUT ki)
     {
         var inp = new INPUT { type = INPUT_KEYBOARD, u = new InputUnion { ki = ki } };
-        SendInput(1, ref inp, Marshal.SizeOf<INPUT>());
+        if (SendInput(1, ref inp, Marshal.SizeOf<INPUT>()) != 1) Interlocked.Increment(ref _failed);
     }
 
     // ── Win32 ──

@@ -21,6 +21,9 @@ data class PadConfig(
     val scrollSpeed: Float = 1f,
     val naturalScroll: Boolean = true,
     val tapToClick: Boolean = true,
+    val two: String = "right",
+    val three: String = "middle",
+    val slides: Boolean = false,
 )
 
 /** Что тачпад делает с компьютером. */
@@ -71,8 +74,7 @@ fun Modifier.touchpad(scope: CoroutineScope, config: () -> PadConfig, actions: P
         var speed = 0f // dp/мс, сглаженная
 
         // прокрутка
-        var scrollAxis = 0 // 0 — не решено, 1 — вертикаль, 2 — горизонталь, 3 — свободно
-        var scrollAcc = Offset.Zero
+        val scroll = com.mousetether.app.ScrollGesture()
         var velV = 0f; var velH = 0f
         var lastScrollTime = 0L
 
@@ -126,38 +128,36 @@ fun Modifier.touchpad(scope: CoroutineScope, config: () -> PadConfig, actions: P
             disp += Offset(sx / n, sy / n)
             if (disp.getDistance() > holdSlop) holdBroken = true
             if (!moved && disp.getDistance() > tapSlop) moved = true
-            if (!moved && mode != Mode.Drag) continue
+            if (!moved && mode != Mode.Drag && maxPointers != 2) continue
 
             when {
                 mode == Mode.Drag || maxPointers == 1 -> {
                     val v = sqrt(dx * dx + dy * dy) / dp / dt
-                    speed = speed * 0.6f + v * 0.4f
+                    val alpha = 1f - kotlin.math.exp(-dt / 24f)
+                    speed += (v - speed) * alpha
                     val g = gain(speed, cfg)
                     actions.move(dx / dp * g, dy / dp * g)
                 }
                 maxPointers == 2 -> {
-                    val k = 6f * cfg.scrollSpeed / dp // 20 dp ≈ один щелчок колеса (120)
-                    var v = (if (cfg.naturalScroll) dy else -dy) * k
-                    var h = (if (cfg.naturalScroll) -dx else dx) * k
-                    if (scrollAxis == 0) {
-                        scrollAcc += Offset(dx, dy)
-                        if (scrollAcc.getDistance() > 12f * dp) {
-                            val ax = abs(scrollAcc.x); val ay = abs(scrollAcc.y)
-                            scrollAxis = when { ay > ax * 1.8f -> 1; ax > ay * 1.8f -> 2; else -> 3 }
-                        }
-                    }
-                    if (scrollAxis == 0) continue // пока направление не ясно — не прокручиваем вбок
-                    if (scrollAxis == 1) h = 0f
-                    if (scrollAxis == 2) v = 0f
+                    val (x, y) = scroll.step(dx / dp, dy / dp) ?: continue
+                    moved = true
+                    val k = 6f * cfg.scrollSpeed * (if (cfg.naturalScroll) 1 else -1)
+                    val v = y * k
+                    val h = -x * k
                     actions.scroll(v, h)
-                    velV = velV * 0.5f + v / dt * 0.5f
-                    velH = velH * 0.5f + h / dt * 0.5f
+                    val alpha = 1f - kotlin.math.exp(-dt / 24f)
+                    velV += (v / dt - velV) * alpha
+                    velH += (h / dt - velH) * alpha
                     lastScrollTime = now
                 }
                 else -> if (!swipeDone) {
                     swipe += Offset(dx / dp, dy / dp)
                     if (swipeAxis == 0 && swipe.getDistance() > 45f) swipeAxis = if (abs(swipe.x) > abs(swipe.y)) 2 else 1
-                    if (swipeAxis == 2) {
+                    if (swipeAxis == 2 && cfg.slides) {
+                        actions.key(if (swipe.x < 0) "pgdn" else "pgup")
+                        actions.feedback(false)
+                        swipeDone = true
+                    } else if (swipeAxis == 2) {
                         // каждые ~70 dp — следующее окно
                         while (abs(swipe.x) > (if (altHeld) 70f else 45f)) {
                             val right = swipe.x > 0
@@ -187,8 +187,11 @@ fun Modifier.touchpad(scope: CoroutineScope, config: () -> PadConfig, actions: P
         val duration = lastTime - start
         val tapLimit = if (maxPointers == 1) TAP_MS else MULTI_TAP_MS
         if (!moved && !stoppedFling && cfg.tapToClick && duration < tapLimit && mode == Mode.Idle) {
-            actions.click(when (maxPointers) { 1 -> "left"; 2 -> "right"; else -> "middle" })
-            actions.feedback(false)
+            val button = when (maxPointers) { 1 -> "left"; 2 -> cfg.two; else -> cfg.three }
+            if (button != "off") {
+                actions.click(button)
+                actions.feedback(false)
+            }
         }
 
         // инерция прокрутки

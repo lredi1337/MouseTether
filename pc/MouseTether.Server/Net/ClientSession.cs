@@ -52,7 +52,9 @@ public sealed class ClientSession
 
     /// <summary>Движение идёт по UDP (если от клиента пришёл хоть один UDP-пакет за последние секунды).</summary>
     public long LastUdpTicks { get; private set; }
-    public string Transport => LastUdpTicks != 0 && Environment.TickCount64 - LastUdpTicks < 10000 ? "UDP" : "TCP";
+    long _lastTcpMotion;
+    public string Transport => Environment.TickCount64 - Math.Max(_lastTcpMotion, LastUdpTicks) >= 10000
+        || (_lastTcpMotion == 0 && LastUdpTicks == 0) ? "" : LastUdpTicks > _lastTcpMotion ? "UDP" : "TCP";
 
     public ClientSession(InputServer server, TcpClient tcp, uint id, IInputSink sink)
     {
@@ -107,7 +109,7 @@ public sealed class ClientSession
                 }
                 else if (kind == Proto.FramePacket)
                 {
-                    if (HandlePacket(data)) TcpPackets++;
+                    if (HandlePacket(data)) { TcpPackets++; _lastTcpMotion = Environment.TickCount64; }
                 }
             }
         }
@@ -154,7 +156,13 @@ public sealed class ClientSession
                 break;
             case "text":
                 var s = Str(o, "s");
-                if (!string.IsNullOrEmpty(s) && s.Length <= 4096) Input.Text(s);
+                if (s is { Length: > 4096 })
+                {
+                    Send(new JsonObject { ["t"] = "error", ["code"] = "text_limit",
+                        ["msg"] = "Слишком длинный фрагмент текста. Обновите приложение на телефоне." });
+                    return false;
+                }
+                if (!string.IsNullOrEmpty(s)) Input.Text(s);
                 break;
             case "key":
                 var mods = (o["m"] as JsonArray)?.Select(x => x is JsonValue v && v.TryGetValue<string>(out var m) ? m : "").ToList();

@@ -63,6 +63,37 @@ Console.WriteLine("Контекст ввода:");
 
 // ───────── 3. Протокол ─────────
 Console.WriteLine("Протокол:");
+{
+    var recorder = new Recorder();
+    var a = new InputContext(recorder);
+    var b = new InputContext(recorder);
+    foreach (var client in new[] { a, b })
+    {
+        client.KeyHold("ctrl", true);
+        client.Button(MouseButton.Left, "down");
+    }
+    a.ReleaseAll();
+    Check(recorder.Joined == "key 11 down|btn Left down", "второй телефон продолжает удержание");
+    b.ReleaseAll();
+    Check(recorder.Joined.EndsWith("|btn Left up|key 11 up"), "последний владелец отпускает ввод");
+}
+
+if (args.Contains("--usb"))
+{
+    var record = new Recorder();
+    using var usb = new InputServer(new AppSettings { NoSave = true, Port = 49160, DiscoveryPort = 49161, ServerName = "USB Test" }, record);
+    usb.ApprovalHandler = s => Task.FromResult(IPAddress.IsLoopback(s.Remote.Address));
+    usb.Start();
+    Console.WriteLine("USB READY");
+    var expected = string.Concat(Enumerable.Repeat("char x|", 501))
+        + string.Concat(Enumerable.Repeat("key 8 down|key 8 up|", 501))
+        + string.Join("|", ("я".PadRight(4095, 'я') + "😀Z").Select(c => $"char {c}"))
+        + "|key 11 down|key 11 up|move 27 -3|wheel 120 0|key 22 down|key 22 up";
+    for (int i = 0; i < 900 && record.Count < 5607; i++) await Task.Delay(100);
+    Check(record.Joined == expected, $"Android → Windows, получено событий {record.Count}");
+    return failed;
+}
+
 int port = 47000 + Random.Shared.Next(0, 2000);
 var settings = new AppSettings { NoSave = true, Port = port, DiscoveryPort = port + 1, RequireApproval = true, ServerName = "SELFTEST" };
 var sink = new Recorder();
@@ -294,7 +325,14 @@ try
     // соединение, которое только пингует и не представляется, место не держит
     using (var c = await Client.Connect(port))
     {
-        for (int i = 0; i < 7; i++) { c.SendJson(new JsonObject { ["t"] = "ping", ["ts"] = i }); await Task.Delay(1000); }
+        var started = Environment.TickCount64;
+        for (int i = 0; i < 7; i++)
+        {
+            try { c.SendJson(new JsonObject { ["t"] = "ping", ["ts"] = i }); }
+            catch (IOException) when (Environment.TickCount64 - started >= 5000) { break; }
+            await Task.Delay(1000);
+        }
+        await Task.Delay(150); // allow the reader to remove the closed session
         Check(server.Sessions.Length == 0, "пинги без hello не держат соединение");
     }
 
@@ -303,7 +341,14 @@ try
     {
         c.SendJson(new JsonObject { ["t"] = "hello", ["proto"] = 2, ["id"] = "dev-slow", ["commit"] = Proto.B64(Handshake.Random(32)) });
         await c.Read();
-        for (int i = 0; i < 11; i++) { c.SendJson(new JsonObject { ["t"] = "ping", ["ts"] = i }); await Task.Delay(1000); }
+        var started = Environment.TickCount64;
+        for (int i = 0; i < 11; i++)
+        {
+            try { c.SendJson(new JsonObject { ["t"] = "ping", ["ts"] = i }); }
+            catch (IOException) when (Environment.TickCount64 - started >= 10000) { break; }
+            await Task.Delay(1000);
+        }
+        await Task.Delay(150); // allow the reader to remove the closed session
         Check(server.Sessions.Length == 0, "незавершённое рукопожатие не держит соединение дольше 10 с");
     }
 }
@@ -316,8 +361,9 @@ finally { server.Stop(); }
 static bool Contains(byte[] hay, byte[] needle) => hay.AsSpan().IndexOf(needle) >= 0;
 
 // ───────── 4. Настоящий курсор ─────────
-Console.WriteLine("Курсор Windows (двигается и возвращается на место):");
+if (!args.Contains("--headless"))
 {
+    Console.WriteLine("Курсор Windows (двигается и возвращается на место):");
     var (ox, oy) = WinInput.CursorPos();
     var vs = System.Windows.Forms.SystemInformation.VirtualScreen;
     var primary = System.Windows.Forms.Screen.PrimaryScreen!.Bounds;
@@ -333,11 +379,14 @@ Console.WriteLine("Курсор Windows (двигается и возвраща�
         int ex = Math.Clamp(x0 + dx, vs.Left, vs.Right - 1), ey = Math.Clamp(y0 + dy, vs.Top, vs.Bottom - 1);
         if (x1 != ex || y1 != ey) { allOk = false; report.Add($"({x0},{y0})+({dx},{dy}) → ({x1},{y1}), ждали ({ex},{ey})"); }
     }
-    WinInput.SetCursor(cx, cy);
-    foreach (var (dx, dy) in new[] { (1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (-1, -1), (137, -59), (-300, 211), (3, 3), (-2, 5) }) Step(dx, dy);
-    for (int i = 0; i < 40; i++) Step(1, 0); // медленное движение по пикселю
-    for (int i = 0; i < 40; i++) Step(0, -1);
-    WinInput.SetCursor(ox, oy);
+    try
+    {
+        WinInput.SetCursor(cx, cy);
+        foreach (var (dx, dy) in new[] { (1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (-1, -1), (137, -59), (-300, 211), (3, 3), (-2, 5) }) Step(dx, dy);
+        for (int i = 0; i < 40; i++) Step(1, 0); // медленное движение по пикселю
+        for (int i = 0; i < 40; i++) Step(0, -1);
+    }
+    finally { WinInput.SetCursor(ox, oy); }
     Check(allOk, "абсолютное позиционирование точно до пикселя" + (allOk ? "" : ": " + string.Join("; ", report.Take(5))));
 }
 

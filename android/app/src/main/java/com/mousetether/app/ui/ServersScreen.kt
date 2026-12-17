@@ -185,7 +185,11 @@ private fun ServerRow(s: ServerInfo, busy: Boolean, onClick: () -> Unit, onRemov
         Modifier.fillMaxWidth().clip(shape).background(Ar.Card).border(1.dp, Ar.Line, shape).clickable(onClick = onClick).padding(14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        IconBadge(if (s.source == ServerInfo.Source.Tether) R.drawable.ic_cable else R.drawable.ic_pc, Ar.RedHi)
+        IconBadge(when {
+            s.pairKey != null -> R.drawable.ic_qr
+            s.source == ServerInfo.Source.Tether -> R.drawable.ic_cable
+            else -> R.drawable.ic_pc
+        }, Ar.RedHi)
         Column(Modifier.weight(1f).padding(start = 14.dp)) {
             Text(s.name, fontWeight = FontWeight.SemiBold, fontSize = 16.sp, maxLines = 1)
             Row(verticalAlignment = Alignment.CenterVertically) {

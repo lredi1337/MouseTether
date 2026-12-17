@@ -22,6 +22,8 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import com.mousetether.app.net.Remote
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -47,20 +49,42 @@ fun SettingsScreen(settings: Settings, onBack: () -> Unit) {
             Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 18.dp).padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            SectionLabel("Курсор")
-            ArCard {
-                SliderRow("Скорость", settings.sensitivity, 0.3f..3f, { "×" + "%.1f".format(it) }) { settings.sensitivity = it }
-                SliderRow("Ускорение", settings.acceleration, 0f..1f, { if (it < 0.05f) "нет" else "${(it * 100).roundToInt()}%" }) { settings.acceleration = it }
-                SwitchRow("Касание — клик", "Иначе клик только при удержании", settings.tapToClick) { settings.tapToClick = it }
+            val connection by Remote.state.collectAsState()
+            val pc = connection as? Remote.State.Connected
+            val context = androidx.compose.ui.platform.LocalContext.current
+            val profile = remember(pc?.server?.id) {
+                Settings(context).apply { activePc = pc?.server?.id.orEmpty() }
             }
-            SectionLabel("Прокрутка")
+            androidx.compose.runtime.key(profile) {
+                SectionLabel(if (pc == null) "Курсор · по умолчанию" else "Курсор · " + pc.pcName)
+                ArCard {
+                    SliderRow("Скорость", profile.sensitivity, 0.3f..3f, { "×" + "%.1f".format(it) }) { profile.sensitivity = it }
+                    SliderRow("Ускорение", profile.acceleration, 0f..1f, { if (it < 0.05f) "нет" else "${(it * 100).roundToInt()}%" }) { profile.acceleration = it }
+                    SwitchRow("Касание — клик", "Иначе клик только при удержании", settings.tapToClick) { settings.tapToClick = it }
+                }
+                SectionLabel("Прокрутка")
+                ArCard {
+                    SliderRow("Скорость прокрутки", profile.scrollSpeed, 0.3f..3f, { "×" + "%.1f".format(it) }) { profile.scrollSpeed = it }
+                    SwitchRow("Естественная прокрутка", "Пальцы двигают страницу, как на телефоне и тачпаде", settings.naturalScroll) { settings.naturalScroll = it }
+                }
+            }
+            SectionLabel("Управление")
             ArCard {
-                SliderRow("Скорость прокрутки", settings.scrollSpeed, 0.3f..3f, { "×" + "%.1f".format(it) }) { settings.scrollSpeed = it }
-                SwitchRow("Естественная прокрутка", "Пальцы двигают страницу, как на телефоне и тачпаде", settings.naturalScroll) { settings.naturalScroll = it }
+                TapChoice("Касание двумя пальцами", settings.tapTwo) { settings.tapTwo = it }
+                TapChoice("Касание тремя пальцами", settings.tapThree) { settings.tapThree = it }
+                SwitchRow("Слайды", "Три пальца по горизонтали переключают слайды вместо окон", settings.slidesSwipe) { settings.slidesSwipe = it }
+                var keys by remember { mutableStateOf(settings.shortcuts) }
+                OutlinedTextField(keys, {
+                    keys = it.uppercase().filter { c -> c in 'A'..'Z' || c == ' ' }.take(24)
+                    settings.shortcuts = keys
+                }, label = { Text("Сочетания Ctrl на панели Fn") },
+                    supportingText = { Text("Латинские буквы в нужном порядке, например C V Z A") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth())
             }
             SectionLabel("Прочее")
             ArCard {
                 SwitchRow("Вибрация", "Отклик на клики и перетаскивание", settings.haptics) { settings.haptics = it }
+                SliderRow("Сила отклика", settings.strength, 0f..1f, { if (it < .05f) "системная" else "${(it*100).roundToInt()}%" }) { settings.strength = it }
                 SwitchRow("Кнопки громкости → ПК", "Кнопки громкости телефона меняют громкость компьютера", settings.volumeKeys) { settings.volumeKeys = it }
                 SwitchRow("Не гасить экран", "Пока открыт тачпад", settings.keepScreenOn) { settings.keepScreenOn = it }
                 var port by remember { mutableStateOf(settings.port.toString()) }
@@ -81,8 +105,8 @@ fun SettingsScreen(settings: Settings, onBack: () -> Unit) {
                 listOf(
                     "1 палец" to "курсор; касание — левый клик",
                     "Удержать и вести" to "перетаскивание, выделение текста",
-                    "2 пальца" to "прокрутка с инерцией; касание — правый клик",
-                    "3 пальца" to "касание — средний клик; влево/вправо — переключение окон; вверх — все окна; вниз — рабочий стол",
+                    "2 пальца" to "прокрутка с инерцией",
+                    "3 пальца" to "влево/вправо — окна или слайды; вверх — все окна; вниз — рабочий стол",
                     "Ctrl, Alt, Shift, Win" to "касание — для одной клавиши; удержание — зажать, пока не коснётесь снова",
                 ).forEach { (k, v) ->
                     Text(k, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 6.dp))
@@ -112,5 +136,19 @@ private fun SwitchRow(title: String, sub: String, initial: Boolean, onChange: (B
             Text(sub, color = Ar.Dim, fontSize = 12.5.sp, lineHeight = 17.sp)
         }
         Switch(v, { v = it; onChange(it) }, colors = arSwitchColors())
+    }
+}
+
+@Composable
+private fun TapChoice(title: String, initial: String, save: (String) -> Unit) {
+    val options = linkedMapOf("left" to "Левый клик", "right" to "Правый клик", "middle" to "Средний клик", "off" to "Выключено")
+    var selected by remember { mutableStateOf(initial) }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(title, Modifier.weight(1f))
+        androidx.compose.material3.TextButton(onClick = {
+            val keys = options.keys.toList()
+            selected = keys[(keys.indexOf(selected) + 1) % keys.size]
+            save(selected)
+        }) { Text(options[selected].orEmpty()) }
     }
 }

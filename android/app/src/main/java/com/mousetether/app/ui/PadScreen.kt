@@ -70,6 +70,10 @@ import com.mousetether.app.Settings
 import com.mousetether.app.input.KeySink
 import com.mousetether.app.input.KeyboardCapture
 import com.mousetether.app.net.Remote
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -118,20 +122,51 @@ fun PadScreen(settings: Settings, onOpenSettings: () -> Unit) {
     val scope = rememberCoroutineScope()
     val mods = remember { Modifiers() }
     var showKeys by rememberSaveable { mutableStateOf(false) }
+    var presentation by rememberSaveable { mutableStateOf(false) }
     var showMedia by rememberSaveable { mutableStateOf(false) }
     var capture by remember { mutableStateOf<KeyboardCapture?>(null) }
     val imeVisible = WindowInsets.isImeVisible
 
     fun haptic(strong: Boolean) {
         if (!settings.haptics) return
+        val strength = settings.strength
+        if (strength >= .05f && view.isHapticFeedbackEnabled) {
+            val vibrator = view.context.getSystemService(android.os.Vibrator::class.java)
+            if (vibrator?.hasVibrator() == true) {
+                val amplitude = if (vibrator.hasAmplitudeControl()) (255 * strength).toInt() else -1
+                vibrator.vibrate(android.os.VibrationEffect.createOneShot(
+                    (6 + strength * (if (strong) 32 else 18)).toLong(), amplitude))
+                return
+            }
+        }
         view.performHapticFeedback(if (strong) HapticFeedbackConstants.LONG_PRESS else HapticFeedbackConstants.KEYBOARD_TAP)
     }
 
     // уходим с экрана (настройки, отключение) — залипшие клавиши на ПК отпускаем
-    DisposableEffect(Unit) { onDispose { mods.releaseAll() } }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle) {
+        fun clearInput() {
+            scope.coroutineContext.cancelChildren()
+            mods.releaseAll()
+            Remote.releaseAll()
+            capture?.forget()
+        }
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) clearInput()
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer); clearInput() }
+    }
     // связь оборвалась — сервер уже отпустил всё сам, гасим и подсветку
     val connectedNow = state is Remote.State.Connected
-    LaunchedEffect(connectedNow) { if (!connectedNow) { mods.locked.clear(); mods.oneShot.clear() } }
+    val pcId = (state as? Remote.State.Connected)?.server?.id.orEmpty()
+    LaunchedEffect(connectedNow, pcId) {
+        settings.activePc = pcId
+        scope.coroutineContext.cancelChildren()
+        capture?.forget()
+        mods.locked.clear()
+        mods.oneShot.clear()
+    }
 
     fun pressKey(k: String) {
         Remote.key(k, mods.consume())
@@ -149,7 +184,7 @@ fun PadScreen(settings: Settings, onOpenSettings: () -> Unit) {
             // Alt, залипший кнопкой, жест трёх пальцев не трогает
             override fun keyDown(k: String) { if (k !in mods.locked) Remote.keyDown(k) }
             override fun keyUp(k: String) { if (k !in mods.locked) Remote.keyUp(k) }
-            override fun key(k: String, mods: List<String>) = Remote.key(k, mods)
+            override fun key(k: String, mods: List<String>) { capture?.forget(); Remote.key(k, mods) }
             override fun feedback(strong: Boolean) = haptic(strong)
         }
     }
@@ -169,7 +204,8 @@ fun PadScreen(settings: Settings, onOpenSettings: () -> Unit) {
             override fun backspace(n: Int) {
                 // Ctrl/Alt + Backspace — только одиночное стирание с клавиатуры, не правка автозамены
                 val m = if (n == 1 && mods.hasCombo) mods.consume() else emptyList()
-                repeat(n.coerceAtMost(500)) { Remote.key("backspace", m) }
+                if (n == 1) Remote.key("backspace", m)
+                else Remote.text("\b".repeat(n))
                 if (m.isNotEmpty()) capture?.forget() // на ПК стёрто слово — буфер телефона больше не совпадает
             }
             override fun key(name: String) = Remote.key(name, mods.consume())
@@ -195,7 +231,12 @@ fun PadScreen(settings: Settings, onOpenSettings: () -> Unit) {
                 rtt > 120 -> Ar.Red
                 else -> Ar.Dim
             }
-            Box(Modifier.padding(start = 6.dp).size(9.dp).clip(CircleShape).background(color))
+            if (connected == null) {
+                Box(Modifier.padding(start = 6.dp).size(9.dp).clip(CircleShape).background(color))
+            } else {
+                Icon(painterResource(if (connected.udp) R.drawable.ic_wifi else R.drawable.ic_check),
+                    if (rtt > 120) "Высокая задержка" else "Подключено", tint = color, modifier = Modifier.size(20.dp))
+            }
             Column(Modifier.padding(start = 10.dp).weight(1f)) {
                 Text(connected?.pcName ?: "Переподключение…", fontWeight = FontWeight.SemiBold, fontSize = 16.sp, maxLines = 1)
                 Text(
@@ -215,7 +256,8 @@ fun PadScreen(settings: Settings, onOpenSettings: () -> Unit) {
             Modifier.weight(1f).fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(Ar.Pad)
                 .border(1.dp, Ar.Line, RoundedCornerShape(22.dp))
                 .touchpad(scope, {
-                    PadConfig(settings.sensitivity, settings.acceleration, settings.scrollSpeed, settings.naturalScroll, settings.tapToClick)
+                    PadConfig(settings.sensitivity, settings.acceleration, settings.scrollSpeed, settings.naturalScroll, settings.tapToClick,
+                        settings.tapTwo, settings.tapThree, settings.slidesSwipe || presentation)
                 }, actions),
             contentAlignment = Alignment.Center,
         ) {
@@ -225,7 +267,7 @@ fun PadScreen(settings: Settings, onOpenSettings: () -> Unit) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Icon(painterResource(R.drawable.ic_mouse), null, tint = Ar.Line, modifier = Modifier.size(40.dp))
                     Text(
-                        "1 палец — курсор · касание — клик\n2 пальца — прокрутка · касание — правый клик\nудержать — перетащить · 3 пальца — окна",
+                        "1 палец — курсор · касание — клик\n2 пальца — прокрутка\nудержать — перетащить · 3 пальца — жесты",
                         color = Color(0xFF45464E), fontSize = 12.sp, textAlign = TextAlign.Center, lineHeight = 18.sp,
                         modifier = Modifier.padding(top = 10.dp),
                     )
@@ -236,6 +278,15 @@ fun PadScreen(settings: Settings, onOpenSettings: () -> Unit) {
                 factory = { ctx -> KeyboardCapture(ctx).also { it.sink = sink; capture = it } },
                 modifier = Modifier.size(1.dp).align(Alignment.TopStart),
             )
+        }
+
+        if (presentation) {
+            KeyRow {
+                TextKey("F5") { pressKey("f5") }
+                TextKey("←") { pressKey("pgup") }
+                TextKey("→") { pressKey("pgdn") }
+                TextKey("Esc") { pressKey("esc") }
+            }
         }
 
         // ── спецклавиши ──
@@ -256,6 +307,13 @@ fun PadScreen(settings: Settings, onOpenSettings: () -> Unit) {
             if (showKeys) {
                 Spacer(Modifier.height(6.dp))
                 KeyRow {
+                    settings.shortcuts.filter { it in 'A'..'Z' }.toList().distinct().forEach { letter ->
+                        TextKey("Ctrl+$letter") {
+                            Remote.key(letter.lowercase(), listOf("ctrl"))
+                            capture?.forget()
+                            haptic(false)
+                        }
+                    }
                     TextKey("Home") { pressKey("home") }
                     TextKey("End") { pressKey("end") }
                     TextKey("PgUp", repeat = true) { pressKey("pgup") }
@@ -287,6 +345,7 @@ fun PadScreen(settings: Settings, onOpenSettings: () -> Unit) {
                 if (imeVisible) capture?.hide() else capture?.show()
             }
             BarButton(null, "Клавиши", showKeys, label2 = "Fn") { showKeys = !showKeys }
+            BarButton(null, "Слайды", presentation, label2 = "▶") { presentation = !presentation }
             BarButton(R.drawable.ic_music, "Медиа", showMedia) { showMedia = !showMedia }
         }
     }
@@ -341,15 +400,15 @@ private fun RowScope.MediaKey(icon: Int, description: String, repeat: Boolean = 
 @Composable
 private fun RowScope.BarButton(icon: Int?, label: String, active: Boolean, label2: String? = null, onClick: () -> Unit) {
     val shape = RoundedCornerShape(14.dp)
-    Row(
-        Modifier.weight(1f).height(48.dp).clip(shape).background(if (active) Ar.RedSoft else Ar.Card)
+    Column(
+        Modifier.weight(1f).height(54.dp).clip(shape).background(if (active) Ar.RedSoft else Ar.Card)
             .border(1.dp, if (active) Ar.Red else Ar.Line, shape).clickable(onClick = onClick),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center,
     ) {
         val tint = if (active) Ar.RedHi else Ar.Text
         if (icon != null) Icon(painterResource(icon), null, tint = tint, modifier = Modifier.size(20.dp))
         else Text(label2 ?: "", color = tint, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-        Text(label, color = tint, fontSize = 12.5.sp, maxLines = 1, modifier = Modifier.padding(start = 6.dp))
+        Text(label, color = tint, fontSize = 11.sp, maxLines = 1)
     }
 }
 
@@ -367,8 +426,7 @@ private fun Modifier.pressable(repeat: Boolean, onClick: () -> Unit): Modifier {
             var fired = false
             val job = if (repeat) scope.launch { delay(420); fired = true; while (isActive) { current(); delay(55) } } else null
             // null — палец ушёл в прокрутку ряда или жест отменён
-            val up = waitForUpOrCancellation()
-            job?.cancel()
+            val up = try { waitForUpOrCancellation() } finally { job?.cancel() }
             if (up != null && !fired) current()
         }
     }

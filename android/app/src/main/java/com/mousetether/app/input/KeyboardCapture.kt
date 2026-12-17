@@ -78,7 +78,7 @@ class KeyboardCapture(context: Context) : View(context) {
 
     /** Забыть набранное. keepTail — оставить конец текста как контекст для подсказок (длинный буфер). */
     private fun reset(keepTail: Boolean = false) {
-        val tail = if (keepTail) sent.takeLast(24).let { t -> t.substring(t.indexOf(' ').let { if (it in 0 until t.length - 1) it + 1 else 0 }) } else ""
+        val tail = if (keepTail) sent.takeLast(24).dropWhile { it.isLowSurrogate() }.let { t -> t.substring(t.indexOf(' ').let { if (it in 0 until t.length - 1) it + 1 else 0 }) } else ""
         editable.clear()
         editable.append(tail)
         Selection.setSelection(editable, editable.length)
@@ -144,7 +144,7 @@ class KeyboardCapture(context: Context) : View(context) {
         override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
             // поле пустое (или стираем больше, чем знаем) — недостающее стираем прямо на ПК
             val cursor = Selection.getSelectionStart(editable).coerceAtLeast(0)
-            val extra = (beforeLength - cursor).coerceAtLeast(0)
+            val extra = (beforeLength - cursor).coerceIn(0, 500) // unknown text outside the local buffer
             val r = super.deleteSurroundingText(beforeLength, afterLength)
             sync()
             if (extra > 0) sink?.backspace(extra)

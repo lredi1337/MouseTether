@@ -34,7 +34,16 @@ public partial class MainWindow : Window
         _tray.QrRequested += () => { ShowFromTray(); ShowQr(); };
         _tray.ExitRequested += ExitApp;
 
-        _timer.Tick += (_, _) => UpdateDevices();
+        long reported = 0, nextReport = 0;
+        _timer.Tick += (_, _) =>
+        {
+            UpdateDevices();
+            long errors = Input.WinInput.FailedEvents;
+            if (errors == reported || Environment.TickCount64 < nextReport) return;
+            AppendLog($"Windows не приняла события ввода ({errors - reported}). Проверьте активное окно и рабочий стол.");
+            reported = errors;
+            nextReport = Environment.TickCount64 + 10000;
+        };
         TxtVersion.Text = "v" + (typeof(MainWindow).Assembly.GetName().Version?.ToString(3) ?? "1.0");
         SourceInitialized += (_, _) =>
         {
@@ -417,7 +426,7 @@ public partial class MainWindow : Window
                 _state.Foreground = active ? _green : _dim;
                 _dot.Background = active ? _green : _dim;
             }
-            _transport.Text = _s.Pending ? "" : "ДВИЖЕНИЕ ПО " + _s.Transport;
+            _transport.Text = _s.Pending ? "" : _s.Transport == "" ? "НЕТ ДВИЖЕНИЯ" : "ДВИЖЕНИЕ ПО " + _s.Transport;
             var span = DateTime.Now - _s.ConnectedAt;
             _since.Text = span.TotalHours >= 1 ? $"{(int)span.TotalHours} ч {span.Minutes} мин" : span.TotalMinutes >= 1 ? $"{(int)span.TotalMinutes} мин" : $"{span.Seconds} с";
             long ev = _s.Events + _s.UdpPackets + _s.TcpPackets, now = Environment.TickCount64;

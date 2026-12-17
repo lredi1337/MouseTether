@@ -15,6 +15,8 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import com.mousetether.app.DeliveryMonitor
+import com.mousetether.app.textChunks
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -44,7 +46,7 @@ object Remote {
     private val io = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "MouseTether-io").apply { priority = Thread.MAX_PRIORITY } }
 
     // всё ниже меняется только в потоке io
-    private var gen = 0
+    @Volatile private var gen = 0
     private var socket: Socket? = null
     private var out: OutputStream? = null
     private var udp: DatagramSocket? = null
@@ -56,8 +58,10 @@ object Remote {
     private var userClosed = false
     private var attemptNow = 0
     private val pingUdp = HashMap<Long, Long>() // ts пинга → сколько UDP было отправлено к тому моменту
-    private var udpZeroPongs = 0
-    private val queued = AtomicInteger(0)       // движений в очереди: если сеть встала, лишнее отбрасываем
+    private var delivery = DeliveryMonitor()
+    private data class Motion(val generation: Int, val type: Byte, var a: Float, var b: Float)
+    private val motionLock = Any()
+    private var pending: Motion? = null
     private val seq = AtomicInteger(0)
     private lateinit var settings: Settings
 
@@ -109,26 +113,44 @@ object Remote {
 
     private fun motion(type: Byte, a: Float, b: Float) {
         if (!isConnected) return
-        if (queued.get() > 120) return
-        queued.incrementAndGet()
-        io.execute {
-            queued.decrementAndGet()
-            val pc = packets ?: return@execute
-            val n = seq.incrementAndGet()
-            // счётчик — это nonce AES-GCM: по кругу не идём, переподключаемся с новыми ключами
-            if (n == 0) { socket?.close(); return@execute }
-            val p = pc.seal(type, session, n, a, b)
-            val u = udp
-            if (!motionOverTcp && u != null) {
-                try { u.send(DatagramPacket(p, p.size)); udpSent++ } catch (_: Exception) { switchToTcp() }
-            } else sendFrameLocked(Proto.FRAME_PACKET, p)
+        synchronized(motionLock) {
+            val previous = pending
+            val limit = if (type == Proto.TYPE_MOVE) 4000f else 12000f
+            if (previous != null && previous.generation == gen && previous.type == type &&
+                kotlin.math.abs(previous.a + a) <= limit && kotlin.math.abs(previous.b + b) <= limit) {
+                previous.a += a
+                previous.b += b
+                return
+            }
+            val item = Motion(gen, type, a, b)
+            pending = item
+            io.execute {
+                synchronized(motionLock) { if (pending === item) pending = null }
+                if (item.generation == gen && isConnected) sendMotion(type, item.a, item.b)
+            }
         }
+    }
+
+    private fun sendMotion(type: Byte, a: Float, b: Float) {
+        val pc = packets ?: return
+        val n = seq.incrementAndGet()
+        if (n == 0) { socket?.close(); return }
+        val packet = pc.seal(type, session, n, a, b)
+        val u = udp
+        if (!motionOverTcp && u != null) {
+            try {
+                u.send(DatagramPacket(packet, packet.size))
+                udpSent++
+                return
+            } catch (_: Exception) { switchToTcp() }
+        }
+        sendFrameLocked(Proto.FRAME_PACKET, packet)
     }
 
     fun click(button: String = "left") = json(JSONObject().put("t", "btn").put("b", button).put("a", "click"))
     fun buttonDown(button: String = "left") = json(JSONObject().put("t", "btn").put("b", button).put("a", "down"))
     fun buttonUp(button: String = "left") = json(JSONObject().put("t", "btn").put("b", button).put("a", "up"))
-    fun text(s: String) { if (s.isNotEmpty()) json(JSONObject().put("t", "text").put("s", s)) }
+    fun text(s: String) { s.textChunks().forEach { json(JSONObject().put("t", "text").put("s", it)) } }
     fun key(k: String, mods: Collection<String> = emptyList()) =
         json(JSONObject().put("t", "key").put("k", k).put("m", JSONArray(mods.toList())))
     fun keyDown(k: String) = json(JSONObject().put("t", "keydown").put("k", k))
@@ -137,7 +159,11 @@ object Remote {
 
     private fun json(o: JSONObject) {
         if (!isConnected) return
-        io.execute { sendJsonLocked(o) }
+        synchronized(motionLock) {
+            pending = null // preserve ordering across clicks and keys
+            val expected = gen
+            io.execute { if (gen == expected && isConnected) sendJsonLocked(o) }
+        }
     }
 
     // ───────── соединение (поток io) ─────────
@@ -162,7 +188,7 @@ object Remote {
         lastRx = SystemClock.elapsedRealtime()
         motionOverTcp = server.host == "127.0.0.1" || server.host == "localhost"
         udpSent = 0
-        udpZeroPongs = 0
+        delivery = DeliveryMonitor()
         pingUdp.clear()
         val input = DataInputStream(BufferedInputStream(s.getInputStream(), 16384))
         Thread({ readLoop(my, server, input) }, "MouseTether-read").start()
@@ -253,8 +279,8 @@ object Remote {
                 // UDP режется (брандмауэр, изоляция клиентов) — движение по TCP.
                 // Сравниваем с числом пакетов, отправленных ДО этого пинга, и ждём двух подтверждений подряд.
                 val sentBefore = pingUdp.remove(ts)
-                if (!motionOverTcp && sentBefore != null && sentBefore >= 15) {
-                    if (m.optLong("udp", -1) == 0L) { if (++udpZeroPongs >= 2) switchToTcp() } else udpZeroPongs = 0
+                if (!motionOverTcp && sentBefore != null && delivery.lost(sentBefore, m.optLong("udp", -1))) {
+                    switchToTcp()
                 }
             }
             "error" -> {
