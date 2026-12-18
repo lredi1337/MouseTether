@@ -55,3 +55,19 @@ internal class ScrollGesture {
         return delta
     }
 }
+
+/** Что делает касание несколькими пальцами — для подсказок. null, если касание ничего не нажимает. */
+internal fun tapAction(button: String, tapToClick: Boolean): String? = if (!tapToClick) null else when (button) {
+    "left" -> "левый клик"
+    "right" -> "правый клик"
+    "middle" -> "средний клик"
+    else -> null
+}
+
+/** Подсказка на тачпаде с учётом текущих настроек касаний. */
+internal fun padHint(tapToClick: Boolean, two: String, three: String): String {
+    val one = if (tapToClick) "1 палец — курсор · касание — клик" else "1 палец — курсор"
+    val twoLine = tapAction(two, tapToClick)?.let { "2 пальца — прокрутка · касание — $it" } ?: "2 пальца — прокрутка"
+    val threeLine = tapAction(three, tapToClick)?.let { "3 пальца — жесты · касание — $it" } ?: "3 пальца — жесты"
+    return "$one\n$twoLine\nудержать — перетащить · $threeLine"
+}

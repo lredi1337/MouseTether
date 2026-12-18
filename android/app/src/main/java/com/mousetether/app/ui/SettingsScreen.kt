@@ -24,6 +24,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import com.mousetether.app.net.Remote
+import com.mousetether.app.tapAction
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -49,6 +50,9 @@ fun SettingsScreen(settings: Settings, onBack: () -> Unit) {
             Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 18.dp).padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
+            var tapClick by remember { mutableStateOf(settings.tapToClick) }
+            var tapTwo by remember { mutableStateOf(settings.tapTwo) }
+            var tapThree by remember { mutableStateOf(settings.tapThree) }
             val connection by Remote.state.collectAsState()
             val pc = connection as? Remote.State.Connected
             val context = androidx.compose.ui.platform.LocalContext.current
@@ -60,7 +64,7 @@ fun SettingsScreen(settings: Settings, onBack: () -> Unit) {
                 ArCard {
                     SliderRow("Скорость", profile.sensitivity, 0.3f..3f, { "×" + "%.1f".format(it) }) { profile.sensitivity = it }
                     SliderRow("Ускорение", profile.acceleration, 0f..1f, { if (it < 0.05f) "нет" else "${(it * 100).roundToInt()}%" }) { profile.acceleration = it }
-                    SwitchRow("Касание — клик", "Иначе клик только при удержании", settings.tapToClick) { settings.tapToClick = it }
+                    SwitchRow("Касание — клик", "Иначе клик только при удержании", tapClick) { tapClick = it; settings.tapToClick = it }
                 }
                 SectionLabel("Прокрутка")
                 ArCard {
@@ -70,8 +74,8 @@ fun SettingsScreen(settings: Settings, onBack: () -> Unit) {
             }
             SectionLabel("Управление")
             ArCard {
-                TapChoice("Касание двумя пальцами", settings.tapTwo) { settings.tapTwo = it }
-                TapChoice("Касание тремя пальцами", settings.tapThree) { settings.tapThree = it }
+                TapChoice("Касание двумя пальцами", tapTwo) { tapTwo = it; settings.tapTwo = it }
+                TapChoice("Касание тремя пальцами", tapThree) { tapThree = it; settings.tapThree = it }
                 SwitchRow("Слайды", "Три пальца по горизонтали переключают слайды вместо окон", settings.slidesSwipe) { settings.slidesSwipe = it }
                 var keys by remember { mutableStateOf(settings.shortcuts) }
                 OutlinedTextField(keys, {
@@ -103,10 +107,11 @@ fun SettingsScreen(settings: Settings, onBack: () -> Unit) {
             SectionLabel("Жесты")
             ArCard {
                 listOf(
-                    "1 палец" to "курсор; касание — левый клик",
+                    "1 палец" to (if (tapClick) "курсор; касание — левый клик" else "курсор"),
                     "Удержать и вести" to "перетаскивание, выделение текста",
-                    "2 пальца" to "прокрутка с инерцией",
-                    "3 пальца" to "влево/вправо — окна или слайды; вверх — все окна; вниз — рабочий стол",
+                    "2 пальца" to ("прокрутка с инерцией" + (tapAction(tapTwo, tapClick)?.let { "; касание — $it" } ?: "")),
+                    "3 пальца" to ("влево/вправо — окна или слайды; вверх — все окна; вниз — рабочий стол" +
+                        (tapAction(tapThree, tapClick)?.let { "; касание — $it" } ?: "")),
                     "Ctrl, Alt, Shift, Win" to "касание — для одной клавиши; удержание — зажать, пока не коснётесь снова",
                 ).forEach { (k, v) ->
                     Text(k, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 6.dp))

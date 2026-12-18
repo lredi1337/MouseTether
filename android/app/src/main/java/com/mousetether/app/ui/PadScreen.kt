@@ -67,6 +67,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.mousetether.app.R
 import com.mousetether.app.Settings
+import com.mousetether.app.padHint
 import com.mousetether.app.input.KeySink
 import com.mousetether.app.input.KeyboardCapture
 import com.mousetether.app.net.Remote
@@ -130,6 +131,10 @@ fun PadScreen(settings: Settings, onOpenSettings: () -> Unit) {
     fun haptic(strong: Boolean) {
         if (!settings.haptics) return
         val strength = settings.strength
+        // своя сила вибрации — только если вибрация при касании включена в системе
+        val systemHaptics = android.provider.Settings.System.getInt(
+            view.context.contentResolver, android.provider.Settings.System.HAPTIC_FEEDBACK_ENABLED, 1) != 0
+        if (!systemHaptics) return
         if (strength >= .05f && view.isHapticFeedbackEnabled) {
             val vibrator = view.context.getSystemService(android.os.Vibrator::class.java)
             if (vibrator?.hasVibrator() == true) {
@@ -267,7 +272,7 @@ fun PadScreen(settings: Settings, onOpenSettings: () -> Unit) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Icon(painterResource(R.drawable.ic_mouse), null, tint = Ar.Line, modifier = Modifier.size(40.dp))
                     Text(
-                        "1 палец — курсор · касание — клик\n2 пальца — прокрутка\nудержать — перетащить · 3 пальца — жесты",
+                        padHint(settings.tapToClick, settings.tapTwo, settings.tapThree),
                         color = Color(0xFF45464E), fontSize = 12.sp, textAlign = TextAlign.Center, lineHeight = 18.sp,
                         modifier = Modifier.padding(top = 10.dp),
                     )

@@ -37,4 +37,11 @@ class InputRulesTest {
             assertEquals(10f, total, 0.001f)
         }
     }
+
+    @Test fun hintFollowsTapSettings() {
+        assertTrue(padHint(true, "right", "middle").contains("2 пальца — прокрутка · касание — правый клик"))
+        assertTrue(padHint(true, "off", "left").contains("3 пальца — жесты · касание — левый клик"))
+        assertFalse(padHint(true, "off", "off").contains("касание — правый"))
+        assertFalse(padHint(false, "right", "middle").contains("касание"))
+    }
 }
